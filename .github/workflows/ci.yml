@@ -1,0 +1,27 @@
+# 個人リポジトリ共通の再利用可能ワークフロー
+# （Seduce0068/workflows の rust-gates.yml）へ委譲する。
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  gates:
+    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@v1
+    with:
+      # テストが 0 件でも cargo test は成功するため、収集件数を明示的に確認する。
+      extra_gates: |
+        count=$(cargo test --all-targets --locked -- --list | grep -c ': test$' || true)
+        echo "collected tests: $count"
+        test "$count" -gt 0
