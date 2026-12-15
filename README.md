@@ -1,7 +1,8 @@
 # system-all-update
 
 Kubuntu 向けのシステム一括更新ツール。references、システムコンポーネント、
-アプリケーションを順に更新する。外部クレートに依存しない。
+アプリケーションを更新する。Cargo パッケージ自体は外部クレートに依存せず std のみで構築する
+（Termux 用の `termux-job.rs` は rust-script として chrono/fs2 を使用する）。
 
 ## 要件
 
@@ -16,9 +17,9 @@ Kubuntu 向けのシステム一括更新ツール。references、システム�
 cargo install --path . --root "$HOME/.local" --locked --force
 ```
 
-`--root` を省略すると `~/.cargo/bin` に配置される。systemd ユニットは
-`~/.local/bin/system-all-update` を前提とするため、`--root "$HOME/.local"`
-を必ず指定する。`--force` は同一バージョンの再インストールに必要。
+`--root` を省略すると `~/.cargo/bin` に配置される。systemd ユニットの `ExecStart` には
+サービス導入時に実行したバイナリのパス（`env::current_exe()`）が記録されるため、
+導入後にバイナリを移動しないこと（配置先の推奨例として `--root "$HOME/.local"` がある）。`--force` は同一バージョンの再インストールに必要。
 
 バイナリの配置は `cargo install` に統一している。ビルド時に `$HOME` へ
 書き込む `build.rs` は持たない。
@@ -62,6 +63,7 @@ system-all-update --help             # ヘルプ
 
 - `rustup update stable` のみ実行する。nightly などの他ツールチェーンは
   自動更新しない。必要な場合は `rustup update nightly` を手動で実行する
+- npm 更新では `@deepseek-ai/dsh@latest` を明示的に再インストールする（stable タグへの固定）
 
 ## 自動実行
 
@@ -80,7 +82,7 @@ system-all-update --help             # ヘルプ
 Android の JobScheduler により正確な時刻指定はできない。
 
 - 再起動後も維持: `--persisted true`
-- 実行スクリプト: `~/.config/system-all-update/termux-job.sh`
+- 実行スクリプト: `~/.config/system-all-update/termux-job.rs`
 - ログ: `~/.local/share/system-all-update/job.log`
 - 登録確認: `termux-job-scheduler --pending`
 - 解除: `termux-job-scheduler --cancel --job-id 1`
@@ -98,3 +100,7 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+## ライセンス
+
+`AGPL-3.0-or-later`（[LICENSE](LICENSE) を参照）。
