@@ -368,10 +368,19 @@ fn update_references_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
         return true;
     }
 
+    let dirty = Command::new("git")
+        .args(["-C", ref_path, "status", "--porcelain"])
+        .output()
+        .map(|o| !o.stdout.is_empty())
+        .unwrap_or(true);
+    if dirty {
+        logs.push("[WARN] References repository has local changes; skipping git pull.".to_string());
+        return true;
+    }
     run_cmd_captured(
         "References Git Pull",
         "git",
-        &["-C", ref_path, "pull"],
+        &["-C", ref_path, "pull", "--ff-only"],
         dry_run,
         logs,
     )
@@ -439,7 +448,8 @@ fn update_apt_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
         WRAP_APT_AUTOREMOVE,
         &["apt", "-o", "DPkg::Lock::Timeout=600", "autoremove", "-y"],
     );
-    let autoremove_ok = run_cmd_captured("Apt Autoremove", "sudo", &autoremove_args, dry_run, logs);
+    let autoremove_ok =
+        upgrade_ok && run_cmd_captured("Apt Autoremove", "sudo", &autoremove_args, dry_run, logs);
     upgrade_ok && autoremove_ok
 }
 
@@ -466,7 +476,7 @@ fn update_firmware_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
 
     logs.push("[INFO] Running firmware updates via fwupdmgr...".to_string());
     // Use --force to avoid interactive prompt when remotes not enabled
-    let _ = run_cmd_captured(
+    let _ = run_cmd_optional(
         "Fwupd Refresh",
         "fwupdmgr",
         &["refresh", "--force"],
@@ -514,8 +524,11 @@ fn update_snaps_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
                 "[WARN] Could not query pending snap refreshes; falling back to global refresh."
                     .to_string(),
             );
-            let global_args = privileged_args(WRAP_SNAP_REFRESH, &["snap", "refresh"]);
-            return run_cmd_captured("Snap Refresh", "sudo", &global_args, dry_run, logs);
+            logs.push(
+                "[ERROR] Could not query pending snap refreshes; failing closed instead of a global refresh."
+                    .to_string(),
+            );
+            return false;
         }
     };
 
@@ -1020,19 +1033,18 @@ fn update_cargo_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
     updated
 }
 
-fn install_systemd_services(dry_run: bool) {
+fn install_systemd_services(dry_run: bool) -> bool {
     println!("\n=== ⚙️ Installing Automatic Update Service ===");
 
     if is_termux() {
-        install_termux_job(dry_run);
-        return;
+        return install_termux_job(dry_run);
     }
 
     let exe_path = match env::current_exe() {
         Ok(path) => path.to_string_lossy().into_owned(),
         Err(e) => {
             eprintln!("[ERROR] Failed to get current executable path: {}", e);
-            return;
+            return false;
         }
     };
 
@@ -1040,7 +1052,7 @@ fn install_systemd_services(dry_run: bool) {
         Ok(home) if !home.is_empty() => home,
         _ => {
             eprintln!("[ERROR] HOME is not set; cannot install service units.");
-            return;
+            return false;
         }
     };
     // USER が無い環境では HOME の最終コンポーネントをユーザー名に使う。
@@ -1050,6 +1062,28 @@ fn install_systemd_services(dry_run: bool) {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "user".to_string())
     });
+    // Under sudo, HOME/USER may describe root while the service must run as
+    // the invoking user. Resolve that user from SUDO_USER + /etc/passwd so
+    // the unit never runs a user-writable binary as root.
+    let (current_user, home_dir) = match env::var("SUDO_USER") {
+        Ok(sudo_user) if !sudo_user.is_empty() && sudo_user != "root" => {
+            let passwd_home = fs::read_to_string("/etc/passwd").ok().and_then(|content| {
+                content.lines().find_map(|line| {
+                    let fields: Vec<&str> = line.split(':').collect();
+                    if fields.len() >= 6 && fields[0] == sudo_user {
+                        Some(fields[5].to_string())
+                    } else {
+                        None
+                    }
+                })
+            });
+            match passwd_home {
+                Some(h) => (sudo_user, h),
+                None => (current_user, home_dir),
+            }
+        }
+        _ => (current_user, home_dir),
+    };
     // systemd starts the service with a minimal PATH, so rustup/cargo in the
     // user's home would otherwise be invisible.
     let service_path = format!(
@@ -1111,11 +1145,11 @@ WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibern
                 "[ERROR] mktemp -d failed: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             );
-            return;
+            return false;
         }
         Err(e) => {
             eprintln!("[ERROR] Failed to run mktemp -d: {}", e);
-            return;
+            return false;
         }
     };
     let boot_path = temp_dir.join("system-all-update-boot.service");
@@ -1124,7 +1158,7 @@ WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibern
     if let Err(e) = fs::write(&boot_path, boot_service) {
         eprintln!("[ERROR] Failed to write temporary boot service file: {}", e);
         let _ = fs::remove_dir_all(&temp_dir);
-        return;
+        return false;
     }
     if let Err(e) = fs::write(&resume_path, resume_service) {
         eprintln!(
@@ -1132,7 +1166,7 @@ WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibern
             e
         );
         let _ = fs::remove_dir_all(&temp_dir);
-        return;
+        return false;
     }
 
     if dry_run {
@@ -1140,7 +1174,7 @@ WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibern
             "[DRY-RUN] Would install service files into /etc/systemd/system/ and enable them."
         );
         let _ = fs::remove_dir_all(&temp_dir);
-        return;
+        return true;
     }
 
     // install でモードを明示して配置する（mv は既存ファイルの属性を残す）。
@@ -1171,30 +1205,32 @@ WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibern
     );
     let _ = fs::remove_dir_all(&temp_dir);
     if !installed {
-        return;
+        return false;
     }
 
     // Reload daemon and enable services
-    run_cmd(
+    let reload_ok = run_cmd(
         "Systemd Daemon Reload",
         "sudo",
         &["systemctl", "daemon-reload"],
         false,
-    );
-    run_cmd(
+    ) && run_cmd(
         "Enable Boot Service",
         "sudo",
         &["systemctl", "enable", "system-all-update-boot.service"],
         false,
-    );
-    run_cmd(
+    ) && run_cmd(
         "Enable Resume Service",
         "sudo",
         &["systemctl", "enable", "system-all-update-resume.service"],
         false,
     );
-
-    println!("[SUCCESS] 🎉 systemd services successfully installed and enabled!");
+    if reload_ok {
+        println!("[SUCCESS] 🎉 systemd services successfully installed and enabled!");
+    } else {
+        eprintln!("[ERROR] Failed to reload daemon or enable systemd services.");
+    }
+    reload_ok
 }
 
 fn is_termux() -> bool {
@@ -1329,12 +1365,12 @@ fn fix_node_cli_shebangs(dry_run: bool) {
 
 /// Termux には systemd がないため、Android の JobScheduler を使う。
 /// 実行間隔は約 24 時間で、正確な時刻指定はできない。
-fn install_termux_job(dry_run: bool) {
+fn install_termux_job(dry_run: bool) -> bool {
     let home = match env::var("HOME") {
         Ok(home) => home,
         Err(_) => {
             eprintln!("[ERROR] HOME is not set.");
-            return;
+            return false;
         }
     };
     let config_dir = format!("{}/.config/system-all-update", home);
@@ -1350,16 +1386,16 @@ fn install_termux_job(dry_run: bool) {
             "[DRY-RUN] Would write {} and schedule a Termux job.",
             script_path
         );
-        return;
+        return true;
     }
 
     if let Err(e) = fs::create_dir_all(&config_dir) {
         eprintln!("[ERROR] Failed to create {}: {}", config_dir, e);
-        return;
+        return false;
     }
     if let Err(e) = fs::write(&script_path, script) {
         eprintln!("[ERROR] Failed to write {}: {}", script_path, e);
-        return;
+        return false;
     }
 
     #[cfg(unix)]
@@ -1368,7 +1404,7 @@ fn install_termux_job(dry_run: bool) {
         let _ = fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755));
     }
 
-    run_cmd(
+    let scheduled = run_cmd(
         "Termux Job Scheduler",
         &scheduler,
         &[
@@ -1388,8 +1424,13 @@ fn install_termux_job(dry_run: bool) {
         false,
     );
 
-    println!("[INFO] Daily job scheduled at approximately 24h intervals.");
-    println!("[INFO] Log: {}/job.log", log_dir);
+    if scheduled {
+        println!("[INFO] Daily job scheduled at approximately 24h intervals.");
+        println!("[INFO] Log: {}/job.log", log_dir);
+    } else {
+        eprintln!("[ERROR] Failed to schedule Termux job.");
+    }
+    scheduled
 }
 
 fn which_command(cmd: &str) -> bool {
@@ -1401,10 +1442,13 @@ fn which_command(cmd: &str) -> bool {
 }
 
 fn is_installed_via_apt(package: &str) -> bool {
-    Command::new("dpkg")
-        .args(["-l", package])
+    Command::new("dpkg-query")
+        .args(["-W", "-f=${Status}", package])
         .output()
-        .map(|o| o.status.success())
+        .map(|o| {
+            o.status.success()
+                && String::from_utf8_lossy(&o.stdout).trim() == "install ok installed"
+        })
         .unwrap_or(false)
 }
 
@@ -1529,7 +1573,9 @@ fn main() {
     println!("========================================");
 
     if opts.install_service {
-        install_systemd_services(opts.dry_run);
+        if !install_systemd_services(opts.dry_run) {
+            std::process::exit(1);
+        }
         return;
     }
 
