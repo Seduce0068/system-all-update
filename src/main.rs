@@ -638,6 +638,9 @@ fn update_snaps_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
         failed.len()
     ));
 
+    if !failed.is_empty() {
+        HAD_FAILURE.store(true, Ordering::Relaxed);
+    }
     failed.is_empty()
 }
 
@@ -686,6 +689,7 @@ fn parse_snap_refresh_list(text: &str) -> Vec<String> {
 /// Runs `sudo -n snap refresh <name>` and captures snapd's output.
 fn capture_sudo_snap_refresh(name: &str) -> std::io::Result<std::process::Output> {
     Command::new("sudo")
+        .env("LC_ALL", "C")
         .args(["-n"])
         .args(privileged_args(WRAP_SNAP_REFRESH, &["snap", "refresh"]))
         .arg(name)
@@ -722,6 +726,7 @@ fn refresh_single_snap_into(name: &str, logs: &mut Vec<String>) -> SnapRefreshOu
         logs.push("[INFO] 🔐 sudo authentication required for snap refresh.".to_string());
         let authenticated = Command::new("sudo")
             .arg("-v")
+            .env("LC_ALL", "C")
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
@@ -1356,9 +1361,23 @@ fn fix_node_cli_shebangs(dry_run: bool) {
             continue;
         }
         let new_content = content.replacen("#!/usr/bin/env node", &format!("#!{}", node), 1);
-        match fs::write(&target, new_content) {
+        let write_result = (|| -> std::io::Result<()> {
+            let tmp = target.with_extension("shebang-tmp");
+            fs::write(&tmp, &new_content)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&target)?.permissions().mode();
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+            }
+            fs::rename(&tmp, &target)
+        })();
+        match write_result {
             Ok(_) => println!("[SUCCESS] ✅ Fixed shebang: {}", target.display()),
-            Err(e) => eprintln!("[ERROR] ❌ Failed to fix {}: {}", target.display(), e),
+            Err(e) => {
+                eprintln!("[ERROR] ❌ Failed to fix {}: {}", target.display(), e);
+                HAD_FAILURE.store(true, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -1536,9 +1555,33 @@ fn run_all_parallel(dry_run: bool) {
         });
 
         (
-            system_lane.join().unwrap(),
-            user_lane.join().unwrap(),
-            misc_lane.join().unwrap(),
+            system_lane.join().unwrap_or_else(|_| {
+                eprintln!("[ERROR] ❌ system lane thread panicked.");
+                HAD_FAILURE.store(true, Ordering::Relaxed);
+                LaneResult {
+                    name: "system (panicked)",
+                    logs: vec!["[ERROR] lane thread panicked".to_string()],
+                    failed: true,
+                }
+            }),
+            user_lane.join().unwrap_or_else(|_| {
+                eprintln!("[ERROR] ❌ user lane thread panicked.");
+                HAD_FAILURE.store(true, Ordering::Relaxed);
+                LaneResult {
+                    name: "user (panicked)",
+                    logs: vec!["[ERROR] lane thread panicked".to_string()],
+                    failed: true,
+                }
+            }),
+            misc_lane.join().unwrap_or_else(|_| {
+                eprintln!("[ERROR] ❌ misc lane thread panicked.");
+                HAD_FAILURE.store(true, Ordering::Relaxed);
+                LaneResult {
+                    name: "misc (panicked)",
+                    logs: vec!["[ERROR] lane thread panicked".to_string()],
+                    failed: true,
+                }
+            }),
         )
     });
 
@@ -1559,6 +1602,57 @@ fn run_all_parallel(dry_run: bool) {
     print_logs(&firmware_logs);
 }
 
+fn acquire_run_lock() -> Option<std::fs::File> {
+    let dir = env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+            std::path::PathBuf::from(home).join(".cache")
+        });
+    let _ = fs::create_dir_all(&dir);
+    let lock_path = dir.join("system-all-update.lock");
+    let create = |path: &std::path::Path| -> Option<std::fs::File> {
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut f) => {
+                let _ =
+                    std::io::Write::write_all(&mut f, std::process::id().to_string().as_bytes());
+                Some(f)
+            }
+            Err(_) => None,
+        }
+    };
+    if let Some(f) = create(&lock_path) {
+        return Some(f);
+    }
+    let pid_text = fs::read_to_string(&lock_path).unwrap_or_default();
+    let alive = pid_text
+        .trim()
+        .parse::<u32>()
+        .map(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+        .unwrap_or(false);
+    if alive {
+        eprintln!(
+            "[ERROR] ❌ system-all-update is already running (pid {}).",
+            pid_text.trim()
+        );
+        return None;
+    }
+    let _ = fs::remove_file(&lock_path);
+    match create(&lock_path) {
+        Some(f) => Some(f),
+        None => {
+            eprintln!("[ERROR] ❌ Failed to acquire run lock.");
+            None
+        }
+    }
+}
+
 fn main() {
     let opts = match parse_args() {
         Ok(o) => o,
@@ -1566,6 +1660,10 @@ fn main() {
             eprintln!("[ERROR] {}", e);
             std::process::exit(1);
         }
+    };
+
+    let Some(_run_lock) = acquire_run_lock() else {
+        std::process::exit(1);
     };
 
     println!("========================================");
