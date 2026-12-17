@@ -332,6 +332,24 @@ fn print_logs(logs: &[String]) {
     }
 }
 
+fn non_empty_env(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn resolve_service_user(user_env: Option<&str>, home_dir: &str) -> String {
+    if let Some(user) = user_env.map(str::trim).filter(|u| !u.is_empty()) {
+        return user.to_string();
+    }
+    Path::new(home_dir)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "user".to_string())
+}
+
 fn update_references(dry_run: bool) {
     let mut logs = Vec::new();
     update_references_into(dry_run, &mut logs);
@@ -340,9 +358,9 @@ fn update_references(dry_run: bool) {
 
 fn update_references_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
     // マシン固有の絶対パスを使わず、実行ユーザーの HOME から解決する。
-    let home = match env::var("HOME") {
-        Ok(home) if !home.is_empty() => home,
-        _ => {
+    let home = match non_empty_env("HOME") {
+        Some(home) => home,
+        None => {
             logs.push("[WARN] HOME is not set; skipping references update.".to_string());
             return true;
         }
@@ -492,16 +510,18 @@ fn update_npm_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
         let ok = run_cmd_captured("NPM Global Update", "npm", &["update", "-g"], dry_run, logs);
         // npm の既定タグ（latest）は安定リリース。pre-release を自動導入しないよう
         // npm update -g の後に安定タグを明示して再インストールする。
-        if ok {
+        let dsh_ok = if ok {
             run_cmd_captured(
                 "DSH Reinstall (stable tag)",
                 "npm",
                 &["install", "-g", "@deepseek-ai/dsh@latest"],
                 dry_run,
                 logs,
-            );
-        }
-        ok
+            )
+        } else {
+            false
+        };
+        ok && dsh_ok
     } else {
         logs.push("[INFO] npm not found, skipping global npm updates.".to_string());
         true
@@ -521,13 +541,10 @@ fn update_snaps_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
         Some(names) => names,
         None => {
             logs.push(
-                "[WARN] Could not query pending snap refreshes; falling back to global refresh."
-                    .to_string(),
-            );
-            logs.push(
                 "[ERROR] Could not query pending snap refreshes; failing closed instead of a global refresh."
                     .to_string(),
             );
+            HAD_FAILURE.store(true, Ordering::Relaxed);
             return false;
         }
     };
@@ -781,9 +798,8 @@ fn classify_snap_failure(stdout: &str, stderr: &str) -> SnapRefreshOutcome {
 /// The allowlist lives outside the repository so a fresh checkout never
 /// terminates applications without an explicit opt-in.
 fn auto_close_snaps() -> Vec<String> {
-    let home = match env::var("HOME") {
-        Ok(home) => home,
-        Err(_) => return Vec::new(),
+    let Some(home) = non_empty_env("HOME") else {
+        return Vec::new();
     };
     let path = Path::new(&home).join(".config/system-all-update/auto-close-snaps");
     match fs::read_to_string(path) {
@@ -1053,20 +1069,16 @@ fn install_systemd_services(dry_run: bool) -> bool {
         }
     };
 
-    let home_dir = match env::var("HOME") {
-        Ok(home) if !home.is_empty() => home,
-        _ => {
+    let home_dir = match non_empty_env("HOME") {
+        Some(home) => home,
+        None => {
             eprintln!("[ERROR] HOME is not set; cannot install service units.");
             return false;
         }
     };
-    // USER が無い環境では HOME の最終コンポーネントをユーザー名に使う。
-    let current_user = env::var("USER").unwrap_or_else(|_| {
-        Path::new(&home_dir)
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "user".to_string())
-    });
+    // USER が無い、または空の環境では HOME の最終コンポーネントをユーザー名に使う。
+    let user_env = env::var("USER").ok();
+    let current_user = resolve_service_user(user_env.as_deref(), &home_dir);
     // Under sudo, HOME/USER may describe root while the service must run as
     // the invoking user. Resolve that user from SUDO_USER + /etc/passwd so
     // the unit never runs a user-writable binary as root.
@@ -1250,7 +1262,7 @@ fn update_termux_system(dry_run: bool) {
     println!("[INFO] Termux environment detected; using pkg.");
 
     let prefix =
-        env::var("PREFIX").unwrap_or_else(|_| "/data/data/com.termux/files/usr".to_string());
+        non_empty_env("PREFIX").unwrap_or_else(|| "/data/data/com.termux/files/usr".to_string());
     let pkg = format!("{}/bin/pkg", prefix);
     let npm = format!("{}/bin/npm", prefix);
 
@@ -1301,7 +1313,10 @@ fn update_termux_system(dry_run: bool) {
 
 /// Termux には VS Code / snap / flatpak がないため、cargo 管理分のみ扱う。
 fn update_termux_apps(dry_run: bool) {
-    let home = env::var("HOME").unwrap_or_default();
+    let Some(home) = non_empty_env("HOME") else {
+        println!("[WARN] HOME is not set; skipping cargo-update.");
+        return;
+    };
     let cargo_update = format!("{}/.cargo/bin/cargo-install-update", home);
 
     if Path::new(&cargo_update).exists() {
@@ -1328,9 +1343,8 @@ fn update_termux_apps(dry_run: bool) {
 /// npm 12 が生成する `#!/usr/bin/env node` は Termux の `/usr/bin/env`
 /// 不在で起動できない。既知のグローバル CLI の shebang を絶対パスへ直す。
 fn fix_node_cli_shebangs(dry_run: bool) {
-    let prefix = match env::var("PREFIX") {
-        Ok(prefix) => prefix,
-        Err(_) => return,
+    let Some(prefix) = non_empty_env("PREFIX") else {
+        return;
     };
     let node = format!("{}/bin/node", prefix);
     let names = [
@@ -1385,9 +1399,9 @@ fn fix_node_cli_shebangs(dry_run: bool) {
 /// Termux には systemd がないため、Android の JobScheduler を使う。
 /// 実行間隔は約 24 時間で、正確な時刻指定はできない。
 fn install_termux_job(dry_run: bool) -> bool {
-    let home = match env::var("HOME") {
-        Ok(home) => home,
-        Err(_) => {
+    let home = match non_empty_env("HOME") {
+        Some(home) => home,
+        None => {
             eprintln!("[ERROR] HOME is not set.");
             return false;
         }
@@ -1396,7 +1410,7 @@ fn install_termux_job(dry_run: bool) -> bool {
     let script_path = format!("{}/termux-job.rs", config_dir);
     let log_dir = format!("{}/.local/share/system-all-update", home);
     let prefix =
-        env::var("PREFIX").unwrap_or_else(|_| "/data/data/com.termux/files/usr".to_string());
+        non_empty_env("PREFIX").unwrap_or_else(|| "/data/data/com.termux/files/usr".to_string());
     let scheduler = format!("{}/bin/termux-job-scheduler", prefix);
     let script = include_str!("../termux-job.rs");
 
@@ -1608,8 +1622,9 @@ fn acquire_run_lock() -> Option<std::fs::File> {
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            let home = env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-            std::path::PathBuf::from(home).join(".cache")
+            non_empty_env("HOME")
+                .map(|home| std::path::PathBuf::from(home).join(".cache"))
+                .unwrap_or_else(env::temp_dir)
         });
     let _ = fs::create_dir_all(&dir);
     let lock_path = dir.join("system-all-update.lock");
@@ -1857,5 +1872,14 @@ mod tests {
             "error: cannot refresh \"code\": snap is not installed\n"
         )));
         assert!(!needs_authentication(&output_with_stderr("")));
+    }
+
+    #[test]
+    fn resolve_service_user_ignores_empty_or_whitespace_user() {
+        assert_eq!(resolve_service_user(Some("alice"), "/home/bob"), "alice");
+        assert_eq!(resolve_service_user(Some(""), "/home/bob"), "bob");
+        assert_eq!(resolve_service_user(Some("   "), "/home/bob"), "bob");
+        assert_eq!(resolve_service_user(None, "/home/bob"), "bob");
+        assert_eq!(resolve_service_user(None, "/"), "user");
     }
 }
