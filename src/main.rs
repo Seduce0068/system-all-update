@@ -119,9 +119,9 @@ const WRAP_APT_UPGRADE: &str = "/usr/local/sbin/dsh-apt-upgrade";
 const WRAP_APT_AUTOREMOVE: &str = "/usr/local/sbin/dsh-apt-autoremove";
 const WRAP_SNAP_REFRESH: &str = "/usr/local/sbin/dsh-snap-refresh";
 
-/// True when a wrapper from [`WRAP_APT_UPDATE`] and friends is installed.
+/// True when a wrapper from [`WRAP_APT_UPDATE`] and friends is installed and executable.
 fn has_root_wrapper(path: &str) -> bool {
-    std::path::Path::new(path).is_file()
+    is_executable_file(Path::new(path))
 }
 
 /// Arguments for a privileged command: the wrapper when installed, otherwise
@@ -536,6 +536,11 @@ fn update_npm_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
 /// at the end instead of being treated as hard failures.
 fn update_snaps_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
     logs.push("\n=== 📦 Updating Snap Packages ===".to_string());
+
+    if !which_command("snap") {
+        logs.push("[INFO] snap not found, skipping snap updates.".to_string());
+        return true;
+    }
 
     let pending = match pending_snap_refreshes() {
         Some(names) => names,
@@ -1030,14 +1035,15 @@ fn update_cargo_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
         return true;
     }
 
-    let updated = run_cmd_captured(
+    let updated = run_cmd_optional(
         "Cargo Installed Binaries Update",
         "cargo",
         &["install-update", "-a"],
         dry_run,
         logs,
     );
-    // A crates.io connection reset is often transient; retry exactly once.
+    // A crates.io connection reset is often transient; retry exactly once
+    // without poisoning HAD_FAILURE when the retry recovers cleanly.
     if !updated && !dry_run {
         logs.push(
             "[INFO] 🔁 Retrying cargo install-update once (possible transient network error)..."
@@ -1052,6 +1058,108 @@ fn update_cargo_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
         );
     }
     updated
+}
+
+fn validate_unit_field(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() || value.contains('\n') || value.contains('\r') {
+        return Err(format!(
+            "invalid systemd unit field '{}' (empty or contains newline)",
+            label
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_service_user_from_passwd(
+    sudo_user: Option<&str>,
+    passwd_content: &str,
+    fallback_user: String,
+    fallback_home: String,
+) -> Result<(String, String), String> {
+    match sudo_user {
+        Some(su) if !su.is_empty() && su != "root" => {
+            let passwd_home = passwd_content.lines().find_map(|line| {
+                let fields: Vec<&str> = line.split(':').collect();
+                if fields.len() >= 6 && fields[0] == su && !fields[5].is_empty() {
+                    Some(fields[5].to_string())
+                } else {
+                    None
+                }
+            });
+            match passwd_home {
+                Some(h) => Ok((su.to_string(), h)),
+                None => Err(format!(
+                    "SUDO_USER '{}' not found in /etc/passwd; refusing to fall back to root",
+                    su
+                )),
+            }
+        }
+        _ => Ok((fallback_user, fallback_home)),
+    }
+}
+
+fn systemd_service_units(
+    current_user: &str,
+    home_dir: &str,
+    exe_path: &str,
+) -> Result<(String, String), String> {
+    validate_unit_field("User", current_user)?;
+    validate_unit_field("HOME", home_dir)?;
+    validate_unit_field("ExecStart", exe_path)?;
+
+    // systemd starts the service with a minimal PATH, so rustup/cargo in the
+    // user's home would otherwise be invisible.
+    let service_path = format!(
+        "{home}/.cargo/bin:{home}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        home = home_dir
+    );
+
+    let boot_service = format!(
+        r#"[Unit]
+Description=Run system-all-update on system boot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+User={user}
+Environment=HOME={home}
+Environment=PATH={path}
+ExecStart={exe}
+
+[Install]
+WantedBy=multi-user.target
+"#,
+        user = current_user,
+        home = home_dir,
+        path = service_path,
+        exe = exe_path
+    );
+
+    let resume_service = format!(
+        r#"[Unit]
+Description=Run system-all-update on resume from suspend
+After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+User={user}
+Environment=HOME={home}
+Environment=PATH={path}
+ExecStart={exe}
+
+[Install]
+WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
+"#,
+        user = current_user,
+        home = home_dir,
+        path = service_path,
+        exe = exe_path
+    );
+
+    Ok((boot_service, resume_service))
 }
 
 fn install_systemd_services(dry_run: bool) -> bool {
@@ -1082,74 +1190,44 @@ fn install_systemd_services(dry_run: bool) -> bool {
     // Under sudo, HOME/USER may describe root while the service must run as
     // the invoking user. Resolve that user from SUDO_USER + /etc/passwd so
     // the unit never runs a user-writable binary as root.
-    let (current_user, home_dir) = match env::var("SUDO_USER") {
-        Ok(sudo_user) if !sudo_user.is_empty() && sudo_user != "root" => {
-            let passwd_home = fs::read_to_string("/etc/passwd").ok().and_then(|content| {
-                content.lines().find_map(|line| {
-                    let fields: Vec<&str> = line.split(':').collect();
-                    if fields.len() >= 6 && fields[0] == sudo_user {
-                        Some(fields[5].to_string())
-                    } else {
-                        None
-                    }
-                })
-            });
-            match passwd_home {
-                Some(h) => (sudo_user, h),
-                None => (current_user, home_dir),
+    let sudo_user = env::var("SUDO_USER").ok();
+    let passwd_content = if sudo_user
+        .as_deref()
+        .is_some_and(|su| !su.is_empty() && su != "root")
+    {
+        match fs::read_to_string("/etc/passwd") {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!(
+                    "[ERROR] Failed to read /etc/passwd to resolve SUDO_USER: {}",
+                    e
+                );
+                return false;
             }
         }
-        _ => (current_user, home_dir),
+    } else {
+        String::new()
     };
-    // systemd starts the service with a minimal PATH, so rustup/cargo in the
-    // user's home would otherwise be invisible.
-    let service_path = format!(
-        "{home}/.cargo/bin:{home}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-        home = home_dir
-    );
-
-    let boot_service = format!(
-        r#"[Unit]
-Description=Run system-all-update on system boot
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=oneshot
-User={user}
-Environment=HOME={home}
-Environment=PATH={path}
-ExecStart={exe}
-
-[Install]
-WantedBy=multi-user.target
-"#,
-        user = current_user,
-        home = home_dir,
-        path = service_path,
-        exe = exe_path
-    );
-
-    let resume_service = format!(
-        r#"[Unit]
-Description=Run system-all-update on resume from suspend
-After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
-
-[Service]
-Type=oneshot
-User={user}
-Environment=HOME={home}
-Environment=PATH={path}
-ExecStart={exe}
-
-[Install]
-WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
-"#,
-        user = current_user,
-        home = home_dir,
-        path = service_path,
-        exe = exe_path
-    );
+    let (current_user, home_dir) = match resolve_service_user_from_passwd(
+        sudo_user.as_deref(),
+        &passwd_content,
+        current_user,
+        home_dir,
+    ) {
+        Ok(pair) => pair,
+        Err(e) => {
+            eprintln!("[ERROR] {}", e);
+            return false;
+        }
+    };
+    let (boot_service, resume_service) =
+        match systemd_service_units(&current_user, &home_dir, &exe_path) {
+            Ok(units) => units,
+            Err(e) => {
+                eprintln!("[ERROR] {}", e);
+                return false;
+            }
+        };
 
     // 固定 /tmp パスを避け、mkdtemp で衝突しない一時ディレクトリを作る。
     let template = env::temp_dir().join("system-all-update-service.XXXXXX");
@@ -1375,8 +1453,8 @@ fn fix_node_cli_shebangs(dry_run: bool) {
             continue;
         }
         let new_content = content.replacen("#!/usr/bin/env node", &format!("#!{}", node), 1);
+        let tmp = target.with_extension("shebang-tmp");
         let write_result = (|| -> std::io::Result<()> {
-            let tmp = target.with_extension("shebang-tmp");
             fs::write(&tmp, &new_content)?;
             #[cfg(unix)]
             {
@@ -1389,6 +1467,7 @@ fn fix_node_cli_shebangs(dry_run: bool) {
         match write_result {
             Ok(_) => println!("[SUCCESS] ✅ Fixed shebang: {}", target.display()),
             Err(e) => {
+                let _ = fs::remove_file(&tmp);
                 eprintln!("[ERROR] ❌ Failed to fix {}: {}", target.display(), e);
                 HAD_FAILURE.store(true, Ordering::Relaxed);
             }
@@ -1466,12 +1545,33 @@ fn install_termux_job(dry_run: bool) -> bool {
     scheduled
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
 fn which_command(cmd: &str) -> bool {
-    Command::new("which")
-        .arg(cmd)
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false)
+    if cmd.is_empty() {
+        return false;
+    }
+    let cmd_path = Path::new(cmd);
+    if cmd_path.components().count() > 1 {
+        return is_executable_file(cmd_path);
+    }
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    env::split_paths(&path_var)
+        .any(|dir| !dir.as_os_str().is_empty() && is_executable_file(&dir.join(cmd)))
 }
 
 fn is_installed_via_apt(package: &str) -> bool {
@@ -1568,34 +1668,22 @@ fn run_all_parallel(dry_run: bool) {
             }
         });
 
+        let join_lane = |name: &'static str, handle: thread::ScopedJoinHandle<'_, LaneResult>| {
+            handle.join().unwrap_or_else(|_| {
+                eprintln!("[ERROR] ❌ Lane '{}' panicked unexpectedly.", name);
+                HAD_FAILURE.store(true, Ordering::Relaxed);
+                LaneResult {
+                    name,
+                    logs: vec![format!("[ERROR] ❌ Lane '{}' panicked unexpectedly.", name)],
+                    failed: true,
+                }
+            })
+        };
+
         (
-            system_lane.join().unwrap_or_else(|_| {
-                eprintln!("[ERROR] ❌ system lane thread panicked.");
-                HAD_FAILURE.store(true, Ordering::Relaxed);
-                LaneResult {
-                    name: "system (panicked)",
-                    logs: vec!["[ERROR] lane thread panicked".to_string()],
-                    failed: true,
-                }
-            }),
-            user_lane.join().unwrap_or_else(|_| {
-                eprintln!("[ERROR] ❌ user lane thread panicked.");
-                HAD_FAILURE.store(true, Ordering::Relaxed);
-                LaneResult {
-                    name: "user (panicked)",
-                    logs: vec!["[ERROR] lane thread panicked".to_string()],
-                    failed: true,
-                }
-            }),
-            misc_lane.join().unwrap_or_else(|_| {
-                eprintln!("[ERROR] ❌ misc lane thread panicked.");
-                HAD_FAILURE.store(true, Ordering::Relaxed);
-                LaneResult {
-                    name: "misc (panicked)",
-                    logs: vec!["[ERROR] lane thread panicked".to_string()],
-                    failed: true,
-                }
-            }),
+            join_lane("System packages", system_lane),
+            join_lane("User space", user_lane),
+            join_lane("References & flatpak", misc_lane),
         )
     });
 
@@ -1616,19 +1704,22 @@ fn run_all_parallel(dry_run: bool) {
     print_logs(&firmware_logs);
 }
 
-fn acquire_run_lock() -> Option<std::fs::File> {
-    let dir = env::var("XDG_RUNTIME_DIR")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            non_empty_env("HOME")
-                .map(|home| std::path::PathBuf::from(home).join(".cache"))
-                .unwrap_or_else(env::temp_dir)
-        });
-    let _ = fs::create_dir_all(&dir);
-    let lock_path = dir.join("system-all-update.lock");
-    let create = |path: &std::path::Path| -> Option<std::fs::File> {
+struct RunLock {
+    _file: fs::File,
+    path: PathBuf,
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_run_lock_at(lock_path: PathBuf) -> Option<RunLock> {
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let create = |path: &Path| -> Option<fs::File> {
         match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1643,13 +1734,16 @@ fn acquire_run_lock() -> Option<std::fs::File> {
         }
     };
     if let Some(f) = create(&lock_path) {
-        return Some(f);
+        return Some(RunLock {
+            _file: f,
+            path: lock_path,
+        });
     }
     let pid_text = fs::read_to_string(&lock_path).unwrap_or_default();
     let alive = pid_text
         .trim()
         .parse::<u32>()
-        .map(|pid| std::path::Path::new(&format!("/proc/{pid}")).exists())
+        .map(|pid| Path::new(&format!("/proc/{pid}")).exists())
         .unwrap_or(false);
     if alive {
         eprintln!(
@@ -1660,12 +1754,26 @@ fn acquire_run_lock() -> Option<std::fs::File> {
     }
     let _ = fs::remove_file(&lock_path);
     match create(&lock_path) {
-        Some(f) => Some(f),
+        Some(f) => Some(RunLock {
+            _file: f,
+            path: lock_path,
+        }),
         None => {
             eprintln!("[ERROR] ❌ Failed to acquire run lock.");
             None
         }
     }
+}
+
+fn acquire_run_lock() -> Option<RunLock> {
+    let dir = non_empty_env("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            non_empty_env("HOME")
+                .map(|home| PathBuf::from(home).join(".cache"))
+                .unwrap_or_else(env::temp_dir)
+        });
+    acquire_run_lock_at(dir.join("system-all-update.lock"))
 }
 
 fn main() {
@@ -1677,7 +1785,7 @@ fn main() {
         }
     };
 
-    let Some(_run_lock) = acquire_run_lock() else {
+    let Some(run_lock) = acquire_run_lock() else {
         std::process::exit(1);
     };
 
@@ -1686,7 +1794,9 @@ fn main() {
     println!("========================================");
 
     if opts.install_service {
-        if !install_systemd_services(opts.dry_run) {
+        let ok = install_systemd_services(opts.dry_run);
+        drop(run_lock);
+        if !ok {
             std::process::exit(1);
         }
         return;
@@ -1714,7 +1824,9 @@ fn main() {
     println!("       🎉 All Update Tasks Done!        ");
     println!("========================================");
 
-    if HAD_FAILURE.load(Ordering::Relaxed) {
+    let had_failure = HAD_FAILURE.load(Ordering::Relaxed);
+    drop(run_lock);
+    if had_failure {
         eprintln!("[WARN] ⚠️  Some update tasks failed. See the log above.");
         std::process::exit(1);
     }
@@ -1732,6 +1844,21 @@ mod tests {
         match parse_args_from(&args(list)) {
             Ok(ParsedArgs::Run(options)) => options,
             other => panic!("expected Run, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn systemd_service_units_disable_start_timeout() {
+        let (boot, resume) =
+            systemd_service_units("tester", "/home/tester", "/usr/local/bin/system-all-update")
+                .unwrap();
+        for unit in [&boot, &resume] {
+            assert!(unit.contains("Type=oneshot"), "missing oneshot:\n{unit}");
+            assert!(
+                unit.contains("TimeoutStartSec=infinity"),
+                "missing TimeoutStartSec=infinity:\n{unit}"
+            );
+            assert!(unit.contains("User=tester"), "missing user:\n{unit}");
         }
     }
 
@@ -1881,5 +2008,82 @@ mod tests {
         assert_eq!(resolve_service_user(Some("   "), "/home/bob"), "bob");
         assert_eq!(resolve_service_user(None, "/home/bob"), "bob");
         assert_eq!(resolve_service_user(None, "/"), "user");
+    }
+
+    #[test]
+    fn systemd_service_units_rejects_newline_injection() {
+        assert!(
+            systemd_service_units(
+                "tester\nExecStart=/bin/sh",
+                "/home/tester",
+                "/usr/local/bin/system-all-update"
+            )
+            .is_err()
+        );
+        assert!(
+            systemd_service_units(
+                "tester",
+                "/home/tester\r\nUser=root",
+                "/usr/local/bin/system-all-update"
+            )
+            .is_err()
+        );
+        assert!(
+            systemd_service_units(
+                "tester",
+                "/home/tester",
+                "/usr/local/bin/system-all-update\nUser=root"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn resolve_service_user_fails_closed_when_sudo_user_missing() {
+        let passwd =
+            "root:x:0:0:root:/root:/bin/bash\nspark:x:1000:1000:Spark:/home/spark:/bin/bash\n";
+        let (user, home) = resolve_service_user_from_passwd(
+            Some("spark"),
+            passwd,
+            "root".to_string(),
+            "/root".to_string(),
+        )
+        .unwrap();
+        assert_eq!(user, "spark");
+        assert_eq!(home, "/home/spark");
+
+        assert!(
+            resolve_service_user_from_passwd(
+                Some("ghost"),
+                passwd,
+                "root".to_string(),
+                "/root".to_string(),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn which_command_finds_sh_and_rejects_missing() {
+        assert!(which_command("sh"));
+        assert!(!which_command("definitely_nonexistent_cmd_20261218"));
+        assert!(!which_command(""));
+    }
+
+    #[test]
+    fn run_lock_removes_lock_file_on_drop() {
+        let lock_path = env::temp_dir().join(format!(
+            "system-all-update-lock-test-{}.lock",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&lock_path);
+        {
+            let lock = acquire_run_lock_at(lock_path.clone());
+            assert!(lock.is_some());
+            assert!(lock_path.exists());
+            // Second acquisition while current PID holds lock must fail.
+            assert!(acquire_run_lock_at(lock_path.clone()).is_none());
+        }
+        assert!(!lock_path.exists(), "lock file must be removed on drop");
     }
 }
