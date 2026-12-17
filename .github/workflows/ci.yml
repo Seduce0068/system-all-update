@@ -5,7 +5,7 @@ name: CI
 on:
   push:
     branches:
-      - master
+      - main
   pull_request:
   workflow_dispatch:
 
@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   gates:
-    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@v1
+    uses: Seduce0068/workflows/.github/workflows/rust-gates.yml@c81d5faf4054afa78817fcbdd85e2e71b3c25ea3 # v1
     with:
       # テストが 0 件でも cargo test は成功するため、収集件数を明示的に確認する。
       extra_gates: |
