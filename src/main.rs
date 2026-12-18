@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -339,6 +340,65 @@ fn non_empty_env(name: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+const MAX_AUTO_CLOSE_BYTES: u64 = 64 * 1024;
+const MAX_LOCK_FILE_BYTES: u64 = 64;
+const MAX_PASSWD_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SHEBANG_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Reads a UTF-8 text file up to `max_bytes`, failing if the file exceeds the
+/// cap or (when `reject_symlink` is true) if the path is a symlink or non-regular file.
+fn read_to_string_bounded(
+    path: &Path,
+    max_bytes: u64,
+    reject_symlink: bool,
+) -> Result<String, String> {
+    if reject_symlink {
+        let meta = fs::symlink_metadata(path)
+            .map_err(|e| format!("failed to stat {}: {}", path.display(), e))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(format!(
+                "refusing to read non-regular or symlink path: {}",
+                path.display()
+            ));
+        }
+    }
+    let file =
+        fs::File::open(path).map_err(|e| format!("failed to open {}: {}", path.display(), e))?;
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(format!(
+            "file {} exceeds maximum allowed size ({} bytes)",
+            path.display(),
+            max_bytes
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("file {} is not valid UTF-8: {}", path.display(), e))
+}
+
+/// Validates a snap package name per snapd naming rules so it cannot be
+/// interpreted as a CLI option or systemd unit glob.
+fn is_valid_snap_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 40 {
+        return false;
+    }
+    if name.starts_with('-') || name.ends_with('-') || name.contains("--") {
+        return false;
+    }
+    let mut has_letter = false;
+    for b in name.bytes() {
+        if b.is_ascii_lowercase() {
+            has_letter = true;
+        } else if !b.is_ascii_digit() && b != b'-' {
+            return false;
+        }
+    }
+    has_letter
+}
+
 fn resolve_service_user(user_env: Option<&str>, home_dir: &str) -> String {
     if let Some(user) = user_env.map(str::trim).filter(|u| !u.is_empty()) {
         return user.to_string();
@@ -389,7 +449,7 @@ fn update_references_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
     let dirty = Command::new("git")
         .args(["-C", ref_path, "status", "--porcelain"])
         .output()
-        .map(|o| !o.stdout.is_empty())
+        .map(|o| !o.status.success() || !o.stdout.is_empty())
         .unwrap_or(true);
     if dirty {
         logs.push("[WARN] References repository has local changes; skipping git pull.".to_string());
@@ -701,7 +761,9 @@ fn parse_snap_refresh_list(text: &str) -> Vec<String> {
         {
             continue;
         }
-        if let Some(name) = line.split_whitespace().next() {
+        if let Some(name) = line.split_whitespace().next()
+            && is_valid_snap_name(name)
+        {
             names.push(name.to_string());
         }
     }
@@ -710,6 +772,12 @@ fn parse_snap_refresh_list(text: &str) -> Vec<String> {
 
 /// Runs `sudo -n snap refresh <name>` and captures snapd's output.
 fn capture_sudo_snap_refresh(name: &str) -> std::io::Result<std::process::Output> {
+    if !is_valid_snap_name(name) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid snap name: {}", name),
+        ));
+    }
     Command::new("sudo")
         .env("LC_ALL", "C")
         .args(["-n"])
@@ -807,19 +875,19 @@ fn auto_close_snaps() -> Vec<String> {
         return Vec::new();
     };
     let path = Path::new(&home).join(".config/system-all-update/auto-close-snaps");
-    match fs::read_to_string(path) {
+    match read_to_string_bounded(&path, MAX_AUTO_CLOSE_BYTES, false) {
         Ok(contents) => parse_auto_close_list(&contents),
         Err(_) => Vec::new(),
     }
 }
 
-/// Parses the auto-close allowlist: one snap name per line, blank lines and
-/// `#` comments ignored.
+/// Parses the auto-close allowlist: one valid snap name per line, blank lines
+/// and `#` comments ignored.
 fn parse_auto_close_list(contents: &str) -> Vec<String> {
     contents
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && is_valid_snap_name(line))
         .map(str::to_string)
         .collect()
 }
@@ -843,6 +911,9 @@ fn apply_user_manager_env(command: &mut Command, uid: u32) {
 /// Stops the systemd user scopes belonging to `name` so snapd can refresh it.
 /// Returns the stopped unit names; an empty list means no scope was running.
 fn close_snap_apps(name: &str) -> Result<Vec<String>, String> {
+    if !is_valid_snap_name(name) {
+        return Err(format!("invalid snap name: {}", name));
+    }
     let uid = current_uid().ok_or_else(|| "could not determine the current uid".to_string())?;
     let bus = format!("/run/user/{}/bus", uid);
     if !Path::new(&bus).exists() {
@@ -859,6 +930,7 @@ fn close_snap_apps(name: &str) -> Result<Vec<String>, String> {
         "--no-legend",
         "--plain",
         "--no-pager",
+        "--",
         &pattern,
     ]);
     apply_user_manager_env(&mut list, uid);
@@ -886,7 +958,7 @@ fn close_snap_apps(name: &str) -> Result<Vec<String>, String> {
     for unit in &units {
         println!("[INFO] 🛑 Stopping {} to release {}.", unit, name);
         let mut stop = Command::new("systemctl");
-        stop.args(["--user", "stop", unit]);
+        stop.args(["--user", "stop", "--", unit]);
         apply_user_manager_env(&mut stop, uid);
         let status = stop
             .status()
@@ -1061,13 +1133,40 @@ fn update_cargo_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
 }
 
 fn validate_unit_field(label: &str, value: &str) -> Result<(), String> {
-    if value.is_empty() || value.contains('\n') || value.contains('\r') {
+    if value.is_empty() || value.chars().any(char::is_control) {
         return Err(format!(
-            "invalid systemd unit field '{}' (empty or contains newline)",
+            "invalid systemd unit field '{}' (empty or contains control character)",
+            label
+        ));
+    }
+    if label == "User"
+        && value
+            .chars()
+            .any(|c| c.is_whitespace() || c == '%' || c == '"')
+    {
+        return Err(format!(
+            "invalid systemd unit field '{}' (contains disallowed character)",
             label
         ));
     }
     Ok(())
+}
+
+/// Escapes a value for use inside a double-quoted systemd directive (`ExecStart`, `Environment`),
+/// preventing word-splitting, quote breakout, and `%` specifier expansion.
+fn systemd_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn resolve_service_user_from_passwd(
@@ -1113,6 +1212,9 @@ fn systemd_service_units(
         "{home}/.cargo/bin:{home}/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         home = home_dir
     );
+    let quoted_home_env = systemd_quote(&format!("HOME={}", home_dir));
+    let quoted_path_env = systemd_quote(&format!("PATH={}", service_path));
+    let quoted_exe = systemd_quote(exe_path);
 
     let boot_service = format!(
         r#"[Unit]
@@ -1124,17 +1226,17 @@ Wants=network-online.target
 Type=oneshot
 TimeoutStartSec=infinity
 User={user}
-Environment=HOME={home}
-Environment=PATH={path}
+Environment={home_env}
+Environment={path_env}
 ExecStart={exe}
 
 [Install]
 WantedBy=multi-user.target
 "#,
         user = current_user,
-        home = home_dir,
-        path = service_path,
-        exe = exe_path
+        home_env = quoted_home_env,
+        path_env = quoted_path_env,
+        exe = quoted_exe
     );
 
     let resume_service = format!(
@@ -1146,17 +1248,17 @@ After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate
 Type=oneshot
 TimeoutStartSec=infinity
 User={user}
-Environment=HOME={home}
-Environment=PATH={path}
+Environment={home_env}
+Environment={path_env}
 ExecStart={exe}
 
 [Install]
 WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
 "#,
         user = current_user,
-        home = home_dir,
-        path = service_path,
-        exe = exe_path
+        home_env = quoted_home_env,
+        path_env = quoted_path_env,
+        exe = quoted_exe
     );
 
     Ok((boot_service, resume_service))
@@ -1195,7 +1297,7 @@ fn install_systemd_services(dry_run: bool) -> bool {
         .as_deref()
         .is_some_and(|su| !su.is_empty() && su != "root")
     {
-        match fs::read_to_string("/etc/passwd") {
+        match read_to_string_bounded(Path::new("/etc/passwd"), MAX_PASSWD_BYTES, false) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!(
@@ -1441,38 +1543,58 @@ fn fix_node_cli_shebangs(dry_run: bool) {
             Ok(target) => target,
             Err(_) => continue,
         };
-        let content = match fs::read_to_string(&target) {
-            Ok(content) => content,
-            Err(_) => continue,
-        };
-        if !content.starts_with("#!/usr/bin/env node") {
-            continue;
-        }
-        if dry_run {
-            println!("[DRY-RUN] Would fix shebang: {}", target.display());
-            continue;
-        }
-        let new_content = content.replacen("#!/usr/bin/env node", &format!("#!{}", node), 1);
-        let tmp = target.with_extension("shebang-tmp");
-        let write_result = (|| -> std::io::Result<()> {
-            fs::write(&tmp, &new_content)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = fs::metadata(&target)?.permissions().mode();
-                fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-            }
-            fs::rename(&tmp, &target)
-        })();
-        match write_result {
-            Ok(_) => println!("[SUCCESS] ✅ Fixed shebang: {}", target.display()),
+        match fix_shebang_in_file(&target, &node, dry_run) {
+            Ok(true) if dry_run => println!("[DRY-RUN] Would fix shebang: {}", target.display()),
+            Ok(true) => println!("[SUCCESS] ✅ Fixed shebang: {}", target.display()),
+            Ok(false) => {}
             Err(e) => {
-                let _ = fs::remove_file(&tmp);
                 eprintln!("[ERROR] ❌ Failed to fix {}: {}", target.display(), e);
                 HAD_FAILURE.store(true, Ordering::Relaxed);
             }
         }
     }
+}
+
+fn fix_shebang_in_file(target: &Path, node: &str, dry_run: bool) -> Result<bool, String> {
+    let content = match read_to_string_bounded(target, MAX_SHEBANG_SCRIPT_BYTES, true) {
+        Ok(content) => content,
+        Err(_) => return Ok(false),
+    };
+    if !content.starts_with("#!/usr/bin/env node") {
+        return Ok(false);
+    }
+    if dry_run {
+        return Ok(true);
+    }
+    let new_content = content.replacen("#!/usr/bin/env node", &format!("#!{}", node), 1);
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| "target path has no file name".to_string())?
+        .to_string_lossy();
+    let tmp = target.with_file_name(format!("{}.shebang-tmp.{}", file_name, std::process::id()));
+    let write_result = (|| -> std::io::Result<()> {
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        std::io::Write::write_all(&mut file, new_content.as_bytes())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::symlink_metadata(target)?.permissions().mode();
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        }
+        fs::rename(&tmp, target)
+    })();
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(true)
 }
 
 /// Termux には systemd がないため、Android の JobScheduler を使う。
@@ -1593,11 +1715,18 @@ fn is_installed_via_snap(package: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn parse_flatpak_app_installed(stdout: &str, app_id: &str) -> bool {
+    stdout.lines().any(|line| line.trim() == app_id)
+}
+
 fn is_installed_via_flatpak(app_id: &str) -> bool {
     Command::new("flatpak")
-        .args(["list", "--app"])
+        .args(["list", "--app", "--columns=application"])
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(app_id))
+        .map(|o| {
+            o.status.success()
+                && parse_flatpak_app_installed(&String::from_utf8_lossy(&o.stdout), app_id)
+        })
         .unwrap_or(false)
 }
 
@@ -1720,11 +1849,14 @@ fn acquire_run_lock_at(lock_path: PathBuf) -> Option<RunLock> {
         let _ = fs::create_dir_all(parent);
     }
     let create = |path: &Path| -> Option<fs::File> {
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(path) {
             Ok(mut f) => {
                 let _ =
                     std::io::Write::write_all(&mut f, std::process::id().to_string().as_bytes());
@@ -1739,7 +1871,13 @@ fn acquire_run_lock_at(lock_path: PathBuf) -> Option<RunLock> {
             path: lock_path,
         });
     }
-    let pid_text = fs::read_to_string(&lock_path).unwrap_or_default();
+    let pid_text = match read_to_string_bounded(&lock_path, MAX_LOCK_FILE_BYTES, true) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("[ERROR] ❌ Refusing to touch unsafe lock file: {}", e);
+            return None;
+        }
+    };
     let alive = pid_text
         .trim()
         .parse::<u32>()
@@ -1766,14 +1904,17 @@ fn acquire_run_lock_at(lock_path: PathBuf) -> Option<RunLock> {
 }
 
 fn acquire_run_lock() -> Option<RunLock> {
-    let dir = non_empty_env("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            non_empty_env("HOME")
-                .map(|home| PathBuf::from(home).join(".cache"))
-                .unwrap_or_else(env::temp_dir)
-        });
-    acquire_run_lock_at(dir.join("system-all-update.lock"))
+    if let Some(dir) = non_empty_env("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        return acquire_run_lock_at(dir.join("system-all-update.lock"));
+    }
+    if let Some(home) = non_empty_env("HOME") {
+        return acquire_run_lock_at(PathBuf::from(home).join(".cache/system-all-update.lock"));
+    }
+    let lock_name = match current_uid() {
+        Some(uid) => format!("system-all-update-{}.lock", uid),
+        None => "system-all-update.lock".to_string(),
+    };
+    acquire_run_lock_at(env::temp_dir().join(lock_name))
 }
 
 fn main() {
@@ -2085,5 +2226,112 @@ mod tests {
             assert!(acquire_run_lock_at(lock_path.clone()).is_none());
         }
         assert!(!lock_path.exists(), "lock file must be removed on drop");
+    }
+
+    #[test]
+    fn snap_name_validation_rejects_flags_and_globs() {
+        assert!(is_valid_snap_name("bitwarden"));
+        assert!(is_valid_snap_name("firefox-esr"));
+        assert!(is_valid_snap_name("core22"));
+        assert!(!is_valid_snap_name(""));
+        assert!(!is_valid_snap_name("--devmode"));
+        assert!(!is_valid_snap_name("-leading"));
+        assert!(!is_valid_snap_name("trailing-"));
+        assert!(!is_valid_snap_name("double--dash"));
+        assert!(!is_valid_snap_name("wild*card"));
+        assert!(!is_valid_snap_name("Upper"));
+        assert!(!is_valid_snap_name("12345"));
+
+        let parsed = parse_snap_refresh_list("Name Version\n--channel=edge 1.0\nbitwarden 2.0\n");
+        assert_eq!(parsed, vec!["bitwarden".to_string()]);
+
+        let auto = parse_auto_close_list("# comment\n--flag\n*\nfirefox\n");
+        assert_eq!(auto, vec!["firefox".to_string()]);
+    }
+
+    #[test]
+    fn systemd_service_units_quotes_paths_and_escapes_specifiers() {
+        let (boot, _resume) =
+            systemd_service_units("tester", "/home/test user/%h", "/opt/my apps/bin/%n").unwrap();
+        assert!(boot.contains(r#"Environment="HOME=/home/test user/%%h""#));
+        assert!(boot.contains(r#"ExecStart="/opt/my apps/bin/%%n""#));
+        assert!(
+            systemd_service_units("bad user", "/home/tester", "/usr/bin/app").is_err(),
+            "whitespace in User must be rejected"
+        );
+        assert!(
+            systemd_service_units("tester", "/home/tester\0evil", "/usr/bin/app").is_err(),
+            "NUL byte in HOME must be rejected"
+        );
+    }
+
+    #[test]
+    fn parse_flatpak_app_installed_requires_exact_line_match() {
+        let out = "com.visualstudio.code-insiders\norg.mozilla.firefox\n";
+        assert!(!parse_flatpak_app_installed(out, "com.visualstudio.code"));
+        assert!(parse_flatpak_app_installed(
+            out,
+            "com.visualstudio.code-insiders"
+        ));
+    }
+
+    #[test]
+    fn read_to_string_bounded_enforces_size_limit() {
+        let path = env::temp_dir().join(format!(
+            "system-all-update-bounded-test-{}.txt",
+            std::process::id()
+        ));
+        fs::write(&path, "0123456789").unwrap();
+        assert_eq!(
+            read_to_string_bounded(&path, 10, true).unwrap(),
+            "0123456789"
+        );
+        assert!(read_to_string_bounded(&path, 9, true).is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_lock_refuses_symlink_lock_file() {
+        let base = env::temp_dir().join(format!(
+            "system-all-update-symlink-lock-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let target = base.join("victim.txt");
+        let link = base.join("app.lock");
+        fs::write(&target, "important").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(acquire_run_lock_at(link.clone()).is_none());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "important");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fix_shebang_in_file_rewrites_atomically() {
+        let base = env::temp_dir().join(format!(
+            "system-all-update-shebang-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let script = base.join("cli.js");
+        fs::write(&script, "#!/usr/bin/env node\nconsole.log(1);\n").unwrap();
+
+        assert!(fix_shebang_in_file(&script, "/data/usr/bin/node", true).unwrap());
+        assert!(
+            fs::read_to_string(&script)
+                .unwrap()
+                .starts_with("#!/usr/bin/env node")
+        );
+
+        assert!(fix_shebang_in_file(&script, "/data/usr/bin/node", false).unwrap());
+        assert_eq!(
+            fs::read_to_string(&script).unwrap(),
+            "#!/data/usr/bin/node\nconsole.log(1);\n"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }
