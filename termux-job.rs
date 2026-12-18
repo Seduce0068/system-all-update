@@ -13,7 +13,10 @@ use chrono::Local;
 use fs2::FileExt;
 
 fn main() {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| ".".to_string());
     let base = format!("{}/.local/share/system-all-update", home);
     let log_path = format!("{}/job.log", base);
     let lock_path = format!("{}/job.lock", base);
@@ -67,9 +70,25 @@ fn main() {
     append_log(&log_path, &entry);
 
     // 次回以降は 24 時間周期で再登録する。
-    let _ = Command::new(format!("{}/.local/bin/system-all-update", home))
-        .arg("--install-service")
-        .status();
+    match Command::new(&exe).arg("--install-service").status() {
+        Ok(s) if s.success() => {}
+        Ok(s) => append_log(
+            &log_path,
+            &format!(
+                "=== {} warn: --install-service exited with {:?} ===\n",
+                Local::now().to_rfc3339(),
+                s.code()
+            ),
+        ),
+        Err(error) => append_log(
+            &log_path,
+            &format!(
+                "=== {} warn: failed to re-register service: {} ===\n",
+                Local::now().to_rfc3339(),
+                error
+            ),
+        ),
+    }
 
     if !output.status.success() {
         std::process::exit(output.status.code().unwrap_or(1));
