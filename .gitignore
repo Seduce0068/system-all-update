@@ -1,1 +1,4 @@
 /target
+
+# Serena ローカル状態（生成物）
+.serena/
