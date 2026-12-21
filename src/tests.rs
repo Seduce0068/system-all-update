@@ -1,14 +1,14 @@
 use std::env;
 use std::fs;
 
-use crate::cli::{parse_args_from, Options, ParsedArgs};
+use crate::cli::{Options, ParsedArgs, parse_args_from};
 use crate::exec::{acquire_run_lock_at, read_to_string_bounded, which_command};
 use crate::service::{
     resolve_service_user, resolve_service_user_from_passwd, systemd_service_units,
 };
 use crate::snap::{
-    classify_snap_failure, is_valid_snap_name, needs_authentication, parse_auto_close_list,
-    parse_snap_refresh_list, SnapRefreshOutcome,
+    SnapRefreshOutcome, classify_snap_failure, is_valid_snap_name, needs_authentication,
+    parse_auto_close_list, parse_snap_refresh_list,
 };
 use crate::termux::fix_shebang_in_file;
 use crate::updaters::parse_flatpak_app_installed;
@@ -189,57 +189,37 @@ fn resolve_service_user_ignores_empty_or_whitespace_user() {
 
 #[test]
 fn systemd_service_units_rejects_newline_injection() {
-    assert!(systemd_service_units(
-        "tester\nExecStart=/bin/sh",
-        "/home/tester",
-        "/usr/local/bin/system-all-update"
-    )
-    .is_err());
-    assert!(systemd_service_units(
-        "tester",
-        "/home/tester\r\nUser=root",
-        "/usr/local/bin/system-all-update"
-    )
-    .is_err());
-    assert!(systemd_service_units(
-        "tester",
-        "/home/tester",
-        "/usr/local/bin/system-all-update\nUser=root"
-    )
-    .is_err());
+    assert!(
+        systemd_service_units(
+            "tester\nExecStart=/bin/sh",
+            "/home/tester",
+            "/usr/local/bin/system-all-update"
+        )
+        .is_err()
+    );
+    assert!(
+        systemd_service_units(
+            "tester",
+            "/home/tester\r\nUser=root",
+            "/usr/local/bin/system-all-update"
+        )
+        .is_err()
+    );
+    assert!(
+        systemd_service_units(
+            "tester",
+            "/home/tester",
+            "/usr/local/bin/system-all-update\nUser=root"
+        )
+        .is_err()
+    );
 }
 
 #[test]
 fn resolve_service_user_fails_closed_when_sudo_user_missing() {
     let passwd = concat!(
-        "root",
-        ":",
-        "x",
-        ":",
-        "0",
-        ":",
-        "0",
-        ":",
-        "root",
-        ":",
-        "/root",
-        ":",
-        "/bin/bash",
-        "\n",
-        "spark",
-        ":",
-        "x",
-        ":",
-        "1000",
-        ":",
-        "1000",
-        ":",
-        "Spark",
-        ":",
-        "/home/spark",
-        ":",
-        "/bin/bash",
-        "\n",
+        "root", ":", "x", ":", "0", ":", "0", ":", "root", ":", "/root", ":", "/bin/bash", "\n",
+        "spark", ":", "x", ":", "1000", ":", "1000", ":", "Spark", ":", "/home/spark", ":", "/bin/bash", "\n",
     );
     let (user, home) = resolve_service_user_from_passwd(
         Some("spark"),
@@ -251,13 +231,15 @@ fn resolve_service_user_fails_closed_when_sudo_user_missing() {
     assert_eq!(user, "spark");
     assert_eq!(home, "/home/spark");
 
-    assert!(resolve_service_user_from_passwd(
-        Some("ghost"),
-        passwd,
-        "root".to_string(),
-        "/root".to_string(),
-    )
-    .is_err());
+    assert!(
+        resolve_service_user_from_passwd(
+            Some("ghost"),
+            passwd,
+            "root".to_string(),
+            "/root".to_string(),
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -377,9 +359,11 @@ fn fix_shebang_in_file_rewrites_atomically() {
     fs::write(&script, "#!/usr/bin/env node\nconsole.log(1);\n").unwrap();
 
     assert!(fix_shebang_in_file(&script, "/data/usr/bin/node", true).unwrap());
-    assert!(fs::read_to_string(&script)
-        .unwrap()
-        .starts_with("#!/usr/bin/env node"));
+    assert!(
+        fs::read_to_string(&script)
+            .unwrap()
+            .starts_with("#!/usr/bin/env node")
+    );
 
     assert!(fix_shebang_in_file(&script, "/data/usr/bin/node", false).unwrap());
     assert_eq!(
