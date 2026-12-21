@@ -1,0 +1,2 @@
+# False positive: synthetic /etc/passwd fixture moved from src/main.rs during <50KB split.
+5a7f3f64ca52fc373f6554a1a2c9a63f935e0a34:src/tests.rs:generic-password:220

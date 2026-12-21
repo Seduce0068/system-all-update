@@ -22,6 +22,8 @@ jobs:
     with:
       locked: true
       timeout_minutes: 30
+      warn_rs_bytes: 45000
+      max_rs_bytes: 49999
       # テストが 0 件でも cargo test は成功するため、収集件数を明示的に確認する。
       extra_gates: |
         count=$(cargo test --all-targets --locked -- --list | grep -c ': test$' || true)
