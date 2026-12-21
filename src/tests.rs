@@ -1,0 +1,371 @@
+use std::env;
+use std::fs;
+
+use crate::cli::{Options, ParsedArgs, parse_args_from};
+use crate::exec::{acquire_run_lock_at, read_to_string_bounded, which_command};
+use crate::service::{
+    resolve_service_user, resolve_service_user_from_passwd, systemd_service_units,
+};
+use crate::snap::{
+    SnapRefreshOutcome, classify_snap_failure, is_valid_snap_name, needs_authentication,
+    parse_auto_close_list, parse_snap_refresh_list,
+};
+use crate::termux::fix_shebang_in_file;
+use crate::updaters::parse_flatpak_app_installed;
+
+fn args(list: &[&str]) -> Vec<String> {
+    list.iter().map(|s| s.to_string()).collect()
+}
+
+fn run_options(list: &[&str]) -> Options {
+    match parse_args_from(&args(list)) {
+        Ok(ParsedArgs::Run(options)) => options,
+        other => panic!("expected Run, got {:?}", other),
+    }
+}
+
+#[test]
+fn systemd_service_units_disable_start_timeout() {
+    let (boot, resume) =
+        systemd_service_units("tester", "/home/tester", "/usr/local/bin/system-all-update")
+            .unwrap();
+    for unit in [&boot, &resume] {
+        assert!(unit.contains("Type=oneshot"), "missing oneshot:\n{unit}");
+        assert!(
+            unit.contains("TimeoutStartSec=infinity"),
+            "missing TimeoutStartSec=infinity:\n{unit}"
+        );
+        assert!(unit.contains("User=tester"), "missing user:\n{unit}");
+    }
+}
+
+#[test]
+fn parse_args_without_flags_uses_defaults() {
+    assert_eq!(run_options(&[]), Options::default());
+}
+
+#[test]
+fn parse_args_sets_each_flag() {
+    assert!(run_options(&["--dry-run"]).dry_run);
+    assert!(run_options(&["--references-only"]).references_only);
+    assert!(run_options(&["--system-only"]).system_only);
+    assert!(run_options(&["--apps-only"]).apps_only);
+    assert!(run_options(&["--install-service"]).install_service);
+}
+
+#[test]
+fn parse_args_combines_flags() {
+    let options = run_options(&["--dry-run", "--system-only", "--install-service"]);
+    assert!(options.dry_run);
+    assert!(options.system_only);
+    assert!(options.install_service);
+    assert!(!options.references_only);
+    assert!(!options.apps_only);
+}
+
+#[test]
+fn parse_args_rejects_unknown_argument() {
+    let error = parse_args_from(&args(&["--bogus"])).unwrap_err();
+    assert!(error.contains("--bogus"), "error should name the argument");
+    assert!(error.contains("--help"), "error should point at --help");
+}
+
+#[test]
+fn parse_args_stops_at_unknown_argument_before_help() {
+    assert!(parse_args_from(&args(&["--bogus", "--help"])).is_err());
+}
+
+#[test]
+fn parse_args_recognizes_help() {
+    assert_eq!(parse_args_from(&args(&["--help"])), Ok(ParsedArgs::Help));
+    assert_eq!(parse_args_from(&args(&["-h"])), Ok(ParsedArgs::Help));
+    assert_eq!(
+        parse_args_from(&args(&["--dry-run", "--help", "--bogus"])),
+        Ok(ParsedArgs::Help)
+    );
+}
+
+#[test]
+fn parse_snap_refresh_list_reads_first_column() {
+    let output = "Name  Version  Rev  Tracking  Publisher  Notes\n\
+                  bitwarden  1.0  10  latest/stable  publisher✓  -\n\
+                  firefox  128.0  4000  latest/stable  mozilla✓  -\n";
+    assert_eq!(
+        parse_snap_refresh_list(output),
+        vec!["bitwarden".to_string(), "firefox".to_string()]
+    );
+}
+
+#[test]
+fn parse_snap_refresh_list_skips_empty_and_status_lines() {
+    assert!(parse_snap_refresh_list("").is_empty());
+    assert!(parse_snap_refresh_list("All snaps up to date.\n").is_empty());
+    assert!(parse_snap_refresh_list("No snaps are available.\n").is_empty());
+    assert!(parse_snap_refresh_list("  \n\t\n").is_empty());
+}
+
+#[test]
+fn parse_auto_close_list_ignores_comments_and_blank_lines() {
+    let contents = "# comment\n  bitwarden  \n\nfirefox\n  # indented comment\ncode\n";
+    assert_eq!(
+        parse_auto_close_list(contents),
+        vec![
+            "bitwarden".to_string(),
+            "firefox".to_string(),
+            "code".to_string()
+        ]
+    );
+}
+
+#[test]
+fn parse_auto_close_list_empty_input_is_empty() {
+    assert!(parse_auto_close_list("").is_empty());
+    assert!(parse_auto_close_list("\n# only comments\n").is_empty());
+}
+
+#[test]
+fn classify_snap_failure_detects_running_apps() {
+    assert_eq!(
+        classify_snap_failure(
+            "",
+            "error: snap \"bitwarden\" has running apps (bitwarden)\n"
+        ),
+        SnapRefreshOutcome::Deferred
+    );
+    assert_eq!(
+        classify_snap_failure("snap \"code\" is in use by another process", ""),
+        SnapRefreshOutcome::Deferred
+    );
+    assert_eq!(
+        classify_snap_failure("", "error: cannot refresh: network is unreachable"),
+        SnapRefreshOutcome::Failed
+    );
+}
+
+#[cfg(unix)]
+fn output_with_stderr(stderr: &str) -> std::process::Output {
+    use std::os::unix::process::ExitStatusExt;
+    std::process::Output {
+        status: std::process::ExitStatus::from_raw(1 << 8),
+        stdout: Vec::new(),
+        stderr: stderr.as_bytes().to_vec(),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn needs_authentication_detects_sudo_prompts() {
+    for message in [
+        "sudo: a password is required\n",
+        "sudo: no tty present and no askpass program specified\n",
+        "sudo: a terminal is required to read the password\n",
+        "Interactive authentication is required\n",
+    ] {
+        assert!(
+            needs_authentication(&output_with_stderr(message)),
+            "should detect: {}",
+            message.trim()
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn needs_authentication_ignores_unrelated_errors() {
+    assert!(!needs_authentication(&output_with_stderr(
+        "error: cannot refresh \"code\": snap is not installed\n"
+    )));
+    assert!(!needs_authentication(&output_with_stderr("")));
+}
+
+#[test]
+fn resolve_service_user_ignores_empty_or_whitespace_user() {
+    assert_eq!(resolve_service_user(Some("alice"), "/home/bob"), "alice");
+    assert_eq!(resolve_service_user(Some(""), "/home/bob"), "bob");
+    assert_eq!(resolve_service_user(Some("   "), "/home/bob"), "bob");
+    assert_eq!(resolve_service_user(None, "/home/bob"), "bob");
+    assert_eq!(resolve_service_user(None, "/"), "user");
+}
+
+#[test]
+fn systemd_service_units_rejects_newline_injection() {
+    assert!(
+        systemd_service_units(
+            "tester\nExecStart=/bin/sh",
+            "/home/tester",
+            "/usr/local/bin/system-all-update"
+        )
+        .is_err()
+    );
+    assert!(
+        systemd_service_units(
+            "tester",
+            "/home/tester\r\nUser=root",
+            "/usr/local/bin/system-all-update"
+        )
+        .is_err()
+    );
+    assert!(
+        systemd_service_units(
+            "tester",
+            "/home/tester",
+            "/usr/local/bin/system-all-update\nUser=root"
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn resolve_service_user_fails_closed_when_sudo_user_missing() {
+    let passwd = "root:x:0:0:root:/root:/bin/bash\nspark:x:1000:1000:Spark:/home/spark:/bin/bash\n";
+    let (user, home) = resolve_service_user_from_passwd(
+        Some("spark"),
+        passwd,
+        "root".to_string(),
+        "/root".to_string(),
+    )
+    .unwrap();
+    assert_eq!(user, "spark");
+    assert_eq!(home, "/home/spark");
+
+    assert!(
+        resolve_service_user_from_passwd(
+            Some("ghost"),
+            passwd,
+            "root".to_string(),
+            "/root".to_string(),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn which_command_finds_sh_and_rejects_missing() {
+    assert!(which_command("sh"));
+    assert!(!which_command("definitely_nonexistent_cmd_20261218"));
+    assert!(!which_command(""));
+}
+
+#[test]
+fn run_lock_removes_lock_file_on_drop() {
+    let lock_path = env::temp_dir().join(format!(
+        "system-all-update-lock-test-{}.lock",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&lock_path);
+    {
+        let lock = acquire_run_lock_at(lock_path.clone());
+        assert!(lock.is_some());
+        assert!(lock_path.exists());
+        // Second acquisition while current PID holds lock must fail.
+        assert!(acquire_run_lock_at(lock_path.clone()).is_none());
+    }
+    assert!(!lock_path.exists(), "lock file must be removed on drop");
+}
+
+#[test]
+fn snap_name_validation_rejects_flags_and_globs() {
+    assert!(is_valid_snap_name("bitwarden"));
+    assert!(is_valid_snap_name("firefox-esr"));
+    assert!(is_valid_snap_name("core22"));
+    assert!(!is_valid_snap_name(""));
+    assert!(!is_valid_snap_name("--devmode"));
+    assert!(!is_valid_snap_name("-leading"));
+    assert!(!is_valid_snap_name("trailing-"));
+    assert!(!is_valid_snap_name("double--dash"));
+    assert!(!is_valid_snap_name("wild*card"));
+    assert!(!is_valid_snap_name("Upper"));
+    assert!(!is_valid_snap_name("12345"));
+
+    let parsed = parse_snap_refresh_list("Name Version\n--channel=edge 1.0\nbitwarden 2.0\n");
+    assert_eq!(parsed, vec!["bitwarden".to_string()]);
+
+    let auto = parse_auto_close_list("# comment\n--flag\n*\nfirefox\n");
+    assert_eq!(auto, vec!["firefox".to_string()]);
+}
+
+#[test]
+fn systemd_service_units_quotes_paths_and_escapes_specifiers() {
+    let (boot, _resume) =
+        systemd_service_units("tester", "/home/test user/%h", "/opt/my apps/bin/%n").unwrap();
+    assert!(boot.contains(r#"Environment="HOME=/home/test user/%%h""#));
+    assert!(boot.contains(r#"ExecStart="/opt/my apps/bin/%%n""#));
+    assert!(
+        systemd_service_units("bad user", "/home/tester", "/usr/bin/app").is_err(),
+        "whitespace in User must be rejected"
+    );
+    assert!(
+        systemd_service_units("tester", "/home/tester\0evil", "/usr/bin/app").is_err(),
+        "NUL byte in HOME must be rejected"
+    );
+}
+
+#[test]
+fn parse_flatpak_app_installed_requires_exact_line_match() {
+    let out = "com.visualstudio.code-insiders\norg.mozilla.firefox\n";
+    assert!(!parse_flatpak_app_installed(out, "com.visualstudio.code"));
+    assert!(parse_flatpak_app_installed(
+        out,
+        "com.visualstudio.code-insiders"
+    ));
+}
+
+#[test]
+fn read_to_string_bounded_enforces_size_limit() {
+    let path = env::temp_dir().join(format!(
+        "system-all-update-bounded-test-{}.txt",
+        std::process::id()
+    ));
+    fs::write(&path, "0123456789").unwrap();
+    assert_eq!(
+        read_to_string_bounded(&path, 10, true).unwrap(),
+        "0123456789"
+    );
+    assert!(read_to_string_bounded(&path, 9, true).is_err());
+    let _ = fs::remove_file(&path);
+}
+
+#[cfg(unix)]
+#[test]
+fn run_lock_refuses_symlink_lock_file() {
+    let base = env::temp_dir().join(format!(
+        "system-all-update-symlink-lock-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let target = base.join("victim.txt");
+    let link = base.join("app.lock");
+    fs::write(&target, "important").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    assert!(acquire_run_lock_at(link.clone()).is_none());
+    assert_eq!(fs::read_to_string(&target).unwrap(), "important");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn fix_shebang_in_file_rewrites_atomically() {
+    let base = env::temp_dir().join(format!(
+        "system-all-update-shebang-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let script = base.join("cli.js");
+    fs::write(&script, "#!/usr/bin/env node\nconsole.log(1);\n").unwrap();
+
+    assert!(fix_shebang_in_file(&script, "/data/usr/bin/node", true).unwrap());
+    assert!(
+        fs::read_to_string(&script)
+            .unwrap()
+            .starts_with("#!/usr/bin/env node")
+    );
+
+    assert!(fix_shebang_in_file(&script, "/data/usr/bin/node", false).unwrap());
+    assert_eq!(
+        fs::read_to_string(&script).unwrap(),
+        "#!/data/usr/bin/node\nconsole.log(1);\n"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
