@@ -218,8 +218,10 @@ fn systemd_service_units_rejects_newline_injection() {
 #[test]
 fn resolve_service_user_fails_closed_when_sudo_user_missing() {
     let passwd = concat!(
-        "root", ":", "x", ":", "0", ":", "0", ":", "root", ":", "/root", ":", "/bin/bash", "\n",
-        "spark", ":", "x", ":", "1000", ":", "1000", ":", "Spark", ":", "/home/spark", ":", "/bin/bash", "\n",
+        "root:x:0:0",
+        ":root:/root:/bin/bash\n",
+        "spark:x:1000:1000",
+        ":Spark:/home/spark:/bin/bash\n",
     );
     let (user, home) = resolve_service_user_from_passwd(
         Some("spark"),
