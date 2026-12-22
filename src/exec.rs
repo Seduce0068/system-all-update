@@ -3,7 +3,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub(crate) static HAD_FAILURE: AtomicBool = AtomicBool::new(false);
 
@@ -352,21 +352,48 @@ pub(crate) fn which_command(cmd: &str) -> bool {
 }
 
 pub(crate) struct RunLock {
-    _file: fs::File,
     path: PathBuf,
+    pid: u32,
 }
 
 impl Drop for RunLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // A stale-lock recovery can replace the lock with another process's
+        // file while we run, so only remove it while it still names us.
+        let owned = read_to_string_bounded(&self.path, MAX_LOCK_FILE_BYTES, true)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            == Some(self.pid);
+        if owned {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
-pub(crate) fn acquire_run_lock_at(lock_path: PathBuf) -> Option<RunLock> {
-    if let Some(parent) = lock_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let create = |path: &Path| -> Option<fs::File> {
+/// Builds a sibling path that no other process or thread can pick: the name
+/// carries the pid, a process-wide counter and the purpose tag.
+fn unique_lock_sibling(lock_path: &Path, tag: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = lock_path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "system-all-update.lock".to_string());
+    lock_path.with_file_name(format!(".{}.{}.{}.{}", name, tag, std::process::id(), seq))
+}
+
+enum LockPublish {
+    Acquired,
+    AlreadyLocked,
+    Failed,
+}
+
+/// Writes the pid into a private temp file and hard-links it into place.
+/// `hard_link` is atomic and fails with `AlreadyExists`, so the lock file is
+/// never observable empty or half-written.
+fn try_publish_lock(lock_path: &Path, pid_text: &str) -> LockPublish {
+    for _ in 0..8 {
+        let temp_path = unique_lock_sibling(lock_path, "tmp");
         let mut opts = fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -374,63 +401,146 @@ pub(crate) fn acquire_run_lock_at(lock_path: PathBuf) -> Option<RunLock> {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        match opts.open(path) {
-            Ok(mut f) => {
-                let _ =
-                    std::io::Write::write_all(&mut f, std::process::id().to_string().as_bytes());
-                Some(f)
-            }
-            Err(_) => None,
+        let mut file = match opts.open(&temp_path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return LockPublish::Failed,
+        };
+        let written = std::io::Write::write_all(&mut file, pid_text.as_bytes()).is_ok();
+        drop(file);
+        if !written {
+            let _ = fs::remove_file(&temp_path);
+            return LockPublish::Failed;
         }
-    };
-    if let Some(f) = create(&lock_path) {
-        return Some(RunLock {
-            _file: f,
-            path: lock_path,
-        });
+        let linked = fs::hard_link(&temp_path, lock_path);
+        let _ = fs::remove_file(&temp_path);
+        return match linked {
+            Ok(()) => LockPublish::Acquired,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => LockPublish::AlreadyLocked,
+            Err(_) => LockPublish::Failed,
+        };
     }
-    let pid_text = match read_to_string_bounded(&lock_path, MAX_LOCK_FILE_BYTES, true) {
-        Ok(text) => text,
-        Err(e) => {
-            eprintln!("[ERROR] ❌ Refusing to touch unsafe lock file: {}", e);
-            return None;
-        }
-    };
-    let alive = pid_text
-        .trim()
-        .parse::<u32>()
-        .map(|pid| Path::new(&format!("/proc/{pid}")).exists())
-        .unwrap_or(false);
-    if alive {
-        eprintln!(
-            "[ERROR] ❌ system-all-update is already running (pid {}).",
-            pid_text.trim()
-        );
-        return None;
-    }
-    let _ = fs::remove_file(&lock_path);
-    match create(&lock_path) {
-        Some(f) => Some(RunLock {
-            _file: f,
-            path: lock_path,
-        }),
-        None => {
-            eprintln!("[ERROR] ❌ Failed to acquire run lock.");
-            None
-        }
-    }
+    LockPublish::Failed
 }
 
-pub(crate) fn acquire_run_lock() -> Option<RunLock> {
-    if let Some(dir) = non_empty_env("XDG_RUNTIME_DIR").map(PathBuf::from) {
-        return acquire_run_lock_at(dir.join("system-all-update.lock"));
+enum LockRecovery {
+    Retry,
+    Locked,
+    Failed,
+}
+
+/// Moves a stale lock aside before deleting it, so a lock that a racing
+/// process refreshed in the meantime is never deleted by mistake.
+fn recover_stale_lock(lock_path: &Path, stale_pid_text: &str) -> LockRecovery {
+    let quarantine = unique_lock_sibling(lock_path, "stale");
+    match fs::rename(lock_path, &quarantine) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return LockRecovery::Retry,
+        Err(e) => {
+            eprintln!("[ERROR] ❌ Failed to recover stale run lock: {}", e);
+            return LockRecovery::Failed;
+        }
     }
-    if let Some(home) = non_empty_env("HOME") {
-        return acquire_run_lock_at(PathBuf::from(home).join(".cache/system-all-update.lock"));
+    let moved_pid_text = read_to_string_bounded(&quarantine, MAX_LOCK_FILE_BYTES, true).ok();
+    if moved_pid_text.as_deref().map(str::trim) == Some(stale_pid_text.trim()) {
+        let _ = fs::remove_file(&quarantine);
+        return LockRecovery::Retry;
     }
-    let lock_name = match current_uid() {
+    // The lock was refreshed between our read and the rename: restore it.
+    if fs::hard_link(&quarantine, lock_path).is_ok() {
+        let _ = fs::remove_file(&quarantine);
+        return LockRecovery::Locked;
+    }
+    let _ = fs::remove_file(&quarantine);
+    eprintln!("[ERROR] ❌ Run lock changed while recovering a stale lock.");
+    LockRecovery::Failed
+}
+
+pub(crate) fn acquire_run_lock_at(lock_path: PathBuf) -> Option<RunLock> {
+    if let Some(parent) = lock_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let pid = std::process::id();
+    let pid_text = format!("{}\n", pid);
+    for _ in 0..3 {
+        match try_publish_lock(&lock_path, &pid_text) {
+            LockPublish::Acquired => {
+                return Some(RunLock {
+                    path: lock_path,
+                    pid,
+                });
+            }
+            LockPublish::Failed => {
+                eprintln!("[ERROR] ❌ Failed to acquire run lock.");
+                return None;
+            }
+            LockPublish::AlreadyLocked => {}
+        }
+        let existing = match read_to_string_bounded(&lock_path, MAX_LOCK_FILE_BYTES, true) {
+            Ok(text) => text,
+            Err(e) => {
+                eprintln!("[ERROR] ❌ Refusing to touch unsafe lock file: {}", e);
+                return None;
+            }
+        };
+        let alive = existing
+            .trim()
+            .parse::<u32>()
+            .map(|owner| Path::new(&format!("/proc/{owner}")).exists())
+            .unwrap_or(false);
+        if alive {
+            eprintln!(
+                "[ERROR] ❌ system-all-update is already running (pid {}).",
+                existing.trim()
+            );
+            return None;
+        }
+        match recover_stale_lock(&lock_path, &existing) {
+            LockRecovery::Retry => {}
+            LockRecovery::Locked => {
+                eprintln!("[ERROR] ❌ system-all-update is already running.");
+                return None;
+            }
+            LockRecovery::Failed => return None,
+        }
+    }
+    eprintln!("[ERROR] ❌ Failed to acquire run lock.");
+    None
+}
+
+/// Resolves the single canonical run-lock path for this user.
+///
+/// `XDG_RUNTIME_DIR` is accepted but deliberately ignored: keying the lock on
+/// it split systemd units (no runtime dir) from terminal runs
+/// (`/run/user/<uid>`), so both could update concurrently. sudo/root runs are a
+/// different user context (`HOME=/root`) and therefore not excluded from the
+/// invoking user's lock; that is accepted because the updater is per-user and a
+/// shared root-owned lock would add privilege policy without a proven need.
+pub(crate) fn run_lock_path(
+    home: Option<&Path>,
+    runtime_dir: Option<&Path>,
+    temp_dir: &Path,
+    uid: Option<u32>,
+) -> PathBuf {
+    let _ = runtime_dir;
+    if let Some(home) = home {
+        return home.join(".cache/system-all-update.lock");
+    }
+    let lock_name = match uid {
         Some(uid) => format!("system-all-update-{}.lock", uid),
         None => "system-all-update.lock".to_string(),
     };
-    acquire_run_lock_at(env::temp_dir().join(lock_name))
+    temp_dir.join(lock_name)
+}
+
+pub(crate) fn acquire_run_lock() -> Option<RunLock> {
+    let home = non_empty_env("HOME").map(PathBuf::from);
+    let runtime_dir = non_empty_env("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let lock_path = run_lock_path(
+        home.as_deref(),
+        runtime_dir.as_deref(),
+        &env::temp_dir(),
+        current_uid(),
+    );
+    acquire_run_lock_at(lock_path)
 }
