@@ -1,5 +1,6 @@
+use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
 use crate::exec::{
@@ -170,6 +171,44 @@ pub(crate) fn fix_shebang_in_file(
     Ok(true)
 }
 
+/// `termux-job.rs` 内の実行ファイルパスのプレースホルダ。
+const TERMUX_JOB_EXE_PLACEHOLDER: &str = "__SYSTEM_ALL_UPDATE_EXE__";
+
+/// ジョブが起動する `system-all-update` を決める（純関数）。
+///
+/// 実際に起動したバイナリを最優先し、取得できなければ `cargo install` の
+/// 2 配置（`--root ~/.local` と既定の `~/.cargo/bin`）、最後に `PATH` を辿る。
+/// `exists` を差し替えられるようにしてファイルシステムに触れずテストする。
+pub(crate) fn resolve_termux_job_exe(
+    current_exe: Option<&Path>,
+    home: &str,
+    path_dirs: &[PathBuf],
+    exists: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let home = Path::new(home);
+    let mut candidates = Vec::new();
+    if let Some(exe) = current_exe {
+        candidates.push(exe.to_path_buf());
+    }
+    candidates.push(home.join(".local/bin/system-all-update"));
+    candidates.push(home.join(".cargo/bin/system-all-update"));
+    candidates.extend(
+        path_dirs
+            .iter()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .map(|dir| dir.join("system-all-update")),
+    );
+    candidates.into_iter().find(|candidate| exists(candidate))
+}
+
+/// 解決済みの実行ファイルパスを埋め込んだジョブスクリプトを組み立てる。
+pub(crate) fn termux_job_script(exe: &Path) -> String {
+    include_str!("../termux-job.rs").replace(
+        &format!("\"{TERMUX_JOB_EXE_PLACEHOLDER}\""),
+        &format!("{:?}", exe.to_string_lossy()),
+    )
+}
+
 /// Termux には systemd がないため、Android の JobScheduler を使う。
 /// 実行間隔は約 24 時間で、正確な時刻指定はできない。
 pub(crate) fn install_termux_job(dry_run: bool) -> bool {
@@ -186,12 +225,25 @@ pub(crate) fn install_termux_job(dry_run: bool) -> bool {
     let prefix =
         non_empty_env("PREFIX").unwrap_or_else(|| "/data/data/com.termux/files/usr".to_string());
     let scheduler = format!("{}/bin/termux-job-scheduler", prefix);
-    let script = include_str!("../termux-job.rs");
+    let path_dirs: Vec<PathBuf> = env::var_os("PATH")
+        .map(|path| env::split_paths(&path).collect())
+        .unwrap_or_default();
+    let current_exe = env::current_exe().ok();
+    let exe = match resolve_termux_job_exe(current_exe.as_deref(), &home, &path_dirs, Path::is_file)
+    {
+        Some(exe) => exe,
+        None => {
+            eprintln!("[ERROR] Could not locate the system-all-update executable.");
+            return false;
+        }
+    };
+    let script = termux_job_script(&exe);
 
     if dry_run {
         println!(
-            "[DRY-RUN] Would write {} and schedule a Termux job.",
-            script_path
+            "[DRY-RUN] Would write {} (executable: {}) and schedule a Termux job.",
+            script_path,
+            exe.display()
         );
         return true;
     }

@@ -83,6 +83,7 @@ Android の JobScheduler により正確な時刻指定はできない。
 
 - 再起動後も維持: `--persisted true`
 - 実行スクリプト: `~/.config/system-all-update/termux-job.rs`
+  （`--install-service` を実行したバイナリのパスを埋め込む。移動した場合は再実行する）
 - ログ: `~/.local/share/system-all-update/job.log`
 - 登録確認: `termux-job-scheduler --pending`
 - 解除: `termux-job-scheduler --cancel --job-id 1`

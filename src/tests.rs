@@ -1,5 +1,6 @@
 use std::env;
 use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::cli::{Options, ParsedArgs, parse_args_from};
 use crate::exec::{acquire_run_lock_at, read_to_string_bounded, which_command};
@@ -10,7 +11,7 @@ use crate::snap::{
     SnapRefreshOutcome, classify_snap_failure, is_valid_snap_name, needs_authentication,
     parse_auto_close_list, parse_snap_refresh_list,
 };
-use crate::termux::fix_shebang_in_file;
+use crate::termux::{fix_shebang_in_file, resolve_termux_job_exe, termux_job_script};
 use crate::updaters::parse_flatpak_app_installed;
 
 fn args(list: &[&str]) -> Vec<String> {
@@ -373,4 +374,69 @@ fn fix_shebang_in_file_rewrites_atomically() {
         "#!/data/usr/bin/node\nconsole.log(1);\n"
     );
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn termux_job_exe_prefers_the_running_binary() {
+    let current = Path::new("/data/data/com.termux/files/home/.cargo/bin/system-all-update");
+    let path_dirs = [PathBuf::from("/usr/bin")];
+    let exists = |candidate: &Path| {
+        candidate == current || candidate.ends_with(".local/bin/system-all-update")
+    };
+
+    assert_eq!(
+        resolve_termux_job_exe(Some(current), "/home/u", &path_dirs, exists),
+        Some(current.to_path_buf())
+    );
+}
+
+#[test]
+fn termux_job_exe_falls_back_to_home_layouts_then_path() {
+    let local = PathBuf::from("/home/u/.local/bin/system-all-update");
+    let cargo = PathBuf::from("/home/u/.cargo/bin/system-all-update");
+    let on_path = PathBuf::from("/opt/bin/system-all-update");
+    let path_dirs = [PathBuf::from("/opt/bin")];
+
+    assert_eq!(
+        resolve_termux_job_exe(None, "/home/u", &path_dirs, |candidate| {
+            candidate == local.as_path() || candidate == cargo.as_path()
+        }),
+        Some(local)
+    );
+    assert_eq!(
+        resolve_termux_job_exe(None, "/home/u", &path_dirs, |candidate| {
+            candidate == cargo.as_path()
+        }),
+        Some(cargo)
+    );
+    assert_eq!(
+        resolve_termux_job_exe(None, "/home/u", &path_dirs, |candidate| {
+            candidate == on_path.as_path()
+        }),
+        Some(on_path)
+    );
+}
+
+#[test]
+fn termux_job_exe_is_none_when_no_candidate_exists() {
+    assert_eq!(
+        resolve_termux_job_exe(None, "/home/u", &[PathBuf::from("/opt/bin")], |_| false),
+        None
+    );
+}
+
+#[test]
+fn termux_job_script_embeds_resolved_exe() {
+    let exe = Path::new("/data/data/com.termux/files/home/.cargo/bin/system-all-update");
+    let script = termux_job_script(exe);
+
+    assert!(script.contains(&format!("{:?}", exe.to_string_lossy())));
+    assert!(!script.contains("__SYSTEM_ALL_UPDATE_EXE__"));
+    assert!(!script.contains(".local/bin/system-all-update"));
+}
+
+#[test]
+fn termux_job_script_escapes_special_characters() {
+    let exe = Path::new("/tmp/a\"b/system-all-update");
+    assert!(termux_job_script(exe).contains(r#""/tmp/a\"b/system-all-update""#));
 }
