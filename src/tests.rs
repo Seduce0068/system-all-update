@@ -14,7 +14,7 @@ use crate::snap::{
     parse_auto_close_list, parse_snap_refresh_list,
 };
 use crate::termux::fix_shebang_in_file;
-use crate::updaters::parse_flatpak_app_installed;
+use crate::updaters::{has_tracked_changes, parse_flatpak_app_installed};
 
 fn args(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
@@ -390,6 +390,23 @@ fn parse_flatpak_app_installed_requires_exact_line_match() {
         out,
         "com.visualstudio.code-insiders"
     ));
+}
+
+#[test]
+fn has_tracked_changes_ignores_untracked_files() {
+    assert!(!has_tracked_changes(""));
+    assert!(!has_tracked_changes("?? downloaded.tar.gz\n?? notes/\n"));
+
+    for porcelain in [
+        " M src/lib.rs\n?? downloaded.tar.gz\n",
+        "A  new.txt\n",
+        "UU conflict.txt\n",
+    ] {
+        assert!(
+            has_tracked_changes(porcelain),
+            "tracked change must block the pull: {porcelain:?}"
+        );
+    }
 }
 
 #[test]
