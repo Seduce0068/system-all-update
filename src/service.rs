@@ -6,6 +6,8 @@ use std::process::Command;
 use crate::exec::{MAX_PASSWD_BYTES, is_termux, non_empty_env, read_to_string_bounded, run_cmd};
 use crate::termux::install_termux_job;
 
+pub(crate) const SYSTEMD_TIMEOUT_START_SEC: u64 = 3600;
+
 pub(crate) fn resolve_service_user(user_env: Option<&str>, home_dir: &str) -> String {
     if let Some(user) = user_env.map(str::trim).filter(|u| !u.is_empty()) {
         return user.to_string();
@@ -109,7 +111,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-TimeoutStartSec=infinity
+TimeoutStartSec={timeout_sec}
 User={user}
 Environment={home_env}
 Environment={path_env}
@@ -118,6 +120,7 @@ ExecStart={exe}
 [Install]
 WantedBy=multi-user.target
 "#,
+        timeout_sec = SYSTEMD_TIMEOUT_START_SEC,
         user = current_user,
         home_env = quoted_home_env,
         path_env = quoted_path_env,
@@ -131,7 +134,7 @@ After=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate
 
 [Service]
 Type=oneshot
-TimeoutStartSec=infinity
+TimeoutStartSec={timeout_sec}
 User={user}
 Environment={home_env}
 Environment={path_env}
@@ -140,6 +143,7 @@ ExecStart={exe}
 [Install]
 WantedBy=suspend.target hibernate.target hybrid-sleep.target suspend-then-hibernate.target
 "#,
+        timeout_sec = SYSTEMD_TIMEOUT_START_SEC,
         user = current_user,
         home_env = quoted_home_env,
         path_env = quoted_path_env,

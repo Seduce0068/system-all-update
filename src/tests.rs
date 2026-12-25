@@ -3,11 +3,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::cli::{Options, ParsedArgs, parse_args_from};
-use crate::exec::{acquire_run_lock_at, read_to_string_bounded, run_lock_path, which_command};
+use crate::exec::{
+    CmdError, acquire_run_lock_at, read_to_string_bounded, run_cmd_captured_with_timeout,
+    run_cmd_fwupd_captured_with_timeout, run_cmd_optional_with_timeout, run_cmd_with_timeout,
+    run_lock_path, run_output_with_timeout, run_status_with_timeout, which_command,
+};
 use crate::service::{
-    resolve_service_user, resolve_service_user_from_passwd, systemd_service_units,
+    SYSTEMD_TIMEOUT_START_SEC, resolve_service_user, resolve_service_user_from_passwd,
+    systemd_service_units,
 };
 use crate::snap::{
     SnapRefreshOutcome, classify_snap_failure, is_valid_snap_name, needs_authentication,
@@ -28,18 +34,92 @@ fn run_options(list: &[&str]) -> Options {
 }
 
 #[test]
-fn systemd_service_units_disable_start_timeout() {
+fn systemd_service_units_set_finite_start_timeout() {
     let (boot, resume) =
         systemd_service_units("tester", "/home/tester", "/usr/local/bin/system-all-update")
             .unwrap();
+    let expected_timeout = format!("TimeoutStartSec={SYSTEMD_TIMEOUT_START_SEC}");
     for unit in [&boot, &resume] {
         assert!(unit.contains("Type=oneshot"), "missing oneshot:\n{unit}");
         assert!(
-            unit.contains("TimeoutStartSec=infinity"),
-            "missing TimeoutStartSec=infinity:\n{unit}"
+            unit.contains(&expected_timeout),
+            "missing {expected_timeout}:\n{unit}"
+        );
+        assert!(
+            !unit.contains("TimeoutStartSec=infinity"),
+            "must not use infinite start timeout:\n{unit}"
         );
         assert!(unit.contains("User=tester"), "missing user:\n{unit}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_status_and_output_with_timeout_kill_slow_process() {
+    let limit = Duration::from_millis(100);
+
+    let start = Instant::now();
+    let status_err = run_status_with_timeout("sh", &["-c", "exec sleep 5"], limit).unwrap_err();
+    assert!(matches!(status_err, CmdError::TimedOut(d) if d == limit));
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "timed-out status command must return promptly"
+    );
+
+    let start = Instant::now();
+    let output_err = run_output_with_timeout("sh", &["-c", "exec sleep 5"], limit).unwrap_err();
+    assert!(matches!(output_err, CmdError::TimedOut(d) if d == limit));
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "timed-out output command must return promptly"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_cmd_helpers_return_false_and_log_on_timeout() {
+    let limit = Duration::from_millis(100);
+
+    assert!(!run_cmd_with_timeout(
+        "Slow Status",
+        "sh",
+        &["-c", "exec sleep 5"],
+        false,
+        limit,
+    ));
+
+    let mut logs = Vec::new();
+    assert!(!run_cmd_captured_with_timeout(
+        "Slow Captured",
+        "sh",
+        &["-c", "exec sleep 5"],
+        false,
+        &mut logs,
+        limit,
+    ));
+    assert!(logs.iter().any(|l| l.contains("timed out")));
+
+    let mut opt_logs = Vec::new();
+    assert!(!run_cmd_optional_with_timeout(
+        "Slow Optional",
+        "sh",
+        &["-c", "exec sleep 5"],
+        false,
+        &mut opt_logs,
+        limit,
+    ));
+    assert!(opt_logs.iter().any(|l| l.contains("timed out")));
+
+    let mut fwupd_logs = Vec::new();
+    assert!(!run_cmd_fwupd_captured_with_timeout(
+        "Slow Fwupd",
+        "sh",
+        &["-c", "exec sleep 5"],
+        false,
+        &mut fwupd_logs,
+        limit,
+    ));
+    assert!(fwupd_logs.iter().any(|l| l.contains("timed out")));
 }
 
 #[test]

@@ -2,10 +2,101 @@ use std::env;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 pub(crate) static HAD_FAILURE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(1800);
+const SHORT_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+const CMD_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+#[derive(Debug)]
+pub(crate) enum CmdError {
+    Spawn(std::io::Error),
+    Wait(std::io::Error),
+    TimedOut(Duration),
+}
+
+fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Result<ExitStatus, CmdError> {
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let elapsed = start.elapsed();
+                if elapsed >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(CmdError::TimedOut(timeout));
+                }
+                let remaining = timeout.saturating_sub(elapsed);
+                thread::sleep(CMD_POLL_INTERVAL.min(remaining));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(CmdError::Wait(e));
+            }
+        }
+    }
+}
+
+pub(crate) fn run_status_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<ExitStatus, CmdError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .spawn()
+        .map_err(CmdError::Spawn)?;
+    wait_with_timeout(&mut child, timeout)
+}
+
+pub(crate) fn run_output_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, CmdError> {
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(CmdError::Spawn)?;
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let status = wait_with_timeout(&mut child, timeout)?;
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 /// Fixed root wrappers installed by this deployment. When present, the updater
 /// calls them instead of `sudo apt` / `sudo snap`, so a sudoers grant can pin a
@@ -22,6 +113,16 @@ pub(crate) const MAX_PASSWD_BYTES: u64 = 4 * 1024 * 1024;
 pub(crate) const MAX_SHEBANG_SCRIPT_BYTES: u64 = 2 * 1024 * 1024;
 
 pub(crate) fn run_cmd(name: &str, program: &str, args: &[&str], dry_run: bool) -> bool {
+    run_cmd_with_timeout(name, program, args, dry_run, DEFAULT_CMD_TIMEOUT)
+}
+
+pub(crate) fn run_cmd_with_timeout(
+    name: &str,
+    program: &str,
+    args: &[&str],
+    dry_run: bool,
+    timeout: Duration,
+) -> bool {
     println!(
         "[INFO] 🚀 Executing: {} ({} {})",
         name,
@@ -33,9 +134,7 @@ pub(crate) fn run_cmd(name: &str, program: &str, args: &[&str], dry_run: bool) -
         return true;
     }
 
-    let status = Command::new(program).args(args).status();
-
-    match status {
+    match run_status_with_timeout(program, args, timeout) {
         Ok(s) if s.success() => {
             println!("[SUCCESS] ✅ {} completed successfully.", name);
             true
@@ -45,8 +144,18 @@ pub(crate) fn run_cmd(name: &str, program: &str, args: &[&str], dry_run: bool) -
             HAD_FAILURE.store(true, Ordering::Relaxed);
             false
         }
-        Err(e) => {
+        Err(CmdError::TimedOut(limit)) => {
+            eprintln!("[ERROR] ❌ {} timed out after {}s.", name, limit.as_secs());
+            HAD_FAILURE.store(true, Ordering::Relaxed);
+            false
+        }
+        Err(CmdError::Spawn(e)) => {
             eprintln!("[ERROR] ❌ Failed to start command '{}': {}", program, e);
+            HAD_FAILURE.store(true, Ordering::Relaxed);
+            false
+        }
+        Err(CmdError::Wait(e)) => {
+            eprintln!("[ERROR] ❌ Failed while waiting for '{}': {}", program, e);
             HAD_FAILURE.store(true, Ordering::Relaxed);
             false
         }
@@ -85,6 +194,17 @@ pub(crate) fn run_cmd_captured(
     dry_run: bool,
     logs: &mut Vec<String>,
 ) -> bool {
+    run_cmd_captured_with_timeout(name, program, args, dry_run, logs, DEFAULT_CMD_TIMEOUT)
+}
+
+pub(crate) fn run_cmd_captured_with_timeout(
+    name: &str,
+    program: &str,
+    args: &[&str],
+    dry_run: bool,
+    logs: &mut Vec<String>,
+    timeout: Duration,
+) -> bool {
     logs.push(format!(
         "[INFO] 🚀 Executing: {} ({} {})",
         name,
@@ -96,7 +216,7 @@ pub(crate) fn run_cmd_captured(
         return true;
     }
 
-    match Command::new(program).args(args).output() {
+    match run_output_with_timeout(program, args, timeout) {
         Ok(output) => {
             if !output.stdout.is_empty() {
                 logs.push(
@@ -125,9 +245,26 @@ pub(crate) fn run_cmd_captured(
                 false
             }
         }
-        Err(e) => {
+        Err(CmdError::TimedOut(limit)) => {
+            logs.push(format!(
+                "[ERROR] ❌ {} timed out after {}s.",
+                name,
+                limit.as_secs()
+            ));
+            HAD_FAILURE.store(true, Ordering::Relaxed);
+            false
+        }
+        Err(CmdError::Spawn(e)) => {
             logs.push(format!(
                 "[ERROR] ❌ Failed to start command '{}': {}",
+                program, e
+            ));
+            HAD_FAILURE.store(true, Ordering::Relaxed);
+            false
+        }
+        Err(CmdError::Wait(e)) => {
+            logs.push(format!(
+                "[ERROR] ❌ Failed while waiting for '{}': {}",
                 program, e
             ));
             HAD_FAILURE.store(true, Ordering::Relaxed);
@@ -146,6 +283,17 @@ pub(crate) fn run_cmd_optional(
     dry_run: bool,
     logs: &mut Vec<String>,
 ) -> bool {
+    run_cmd_optional_with_timeout(name, program, args, dry_run, logs, DEFAULT_CMD_TIMEOUT)
+}
+
+pub(crate) fn run_cmd_optional_with_timeout(
+    name: &str,
+    program: &str,
+    args: &[&str],
+    dry_run: bool,
+    logs: &mut Vec<String>,
+    timeout: Duration,
+) -> bool {
     logs.push(format!(
         "[INFO] 🚀 Executing: {} ({} {})",
         name,
@@ -157,7 +305,7 @@ pub(crate) fn run_cmd_optional(
         return true;
     }
 
-    match Command::new(program).args(args).output() {
+    match run_output_with_timeout(program, args, timeout) {
         Ok(output) => {
             if !output.stdout.is_empty() {
                 logs.push(
@@ -185,9 +333,24 @@ pub(crate) fn run_cmd_optional(
                 false
             }
         }
-        Err(e) => {
+        Err(CmdError::TimedOut(limit)) => {
+            logs.push(format!(
+                "[WARN] ⚠️  {} timed out after {}s (continuing)",
+                name,
+                limit.as_secs()
+            ));
+            false
+        }
+        Err(CmdError::Spawn(e)) => {
             logs.push(format!(
                 "[WARN] ⚠️  Failed to start command '{}': {} (continuing)",
+                program, e
+            ));
+            false
+        }
+        Err(CmdError::Wait(e)) => {
+            logs.push(format!(
+                "[WARN] ⚠️  Failed while waiting for '{}': {} (continuing)",
                 program, e
             ));
             false
@@ -202,6 +365,17 @@ pub(crate) fn run_cmd_fwupd_captured(
     dry_run: bool,
     logs: &mut Vec<String>,
 ) -> bool {
+    run_cmd_fwupd_captured_with_timeout(name, program, args, dry_run, logs, DEFAULT_CMD_TIMEOUT)
+}
+
+pub(crate) fn run_cmd_fwupd_captured_with_timeout(
+    name: &str,
+    program: &str,
+    args: &[&str],
+    dry_run: bool,
+    logs: &mut Vec<String>,
+    timeout: Duration,
+) -> bool {
     logs.push(format!(
         "[INFO] 🚀 Executing: {} ({} {})",
         name,
@@ -213,7 +387,7 @@ pub(crate) fn run_cmd_fwupd_captured(
         return true;
     }
 
-    match Command::new(program).args(args).output() {
+    match run_output_with_timeout(program, args, timeout) {
         Ok(output) => {
             if !output.stdout.is_empty() {
                 logs.push(
@@ -249,9 +423,26 @@ pub(crate) fn run_cmd_fwupd_captured(
                 false
             }
         }
-        Err(e) => {
+        Err(CmdError::TimedOut(limit)) => {
+            logs.push(format!(
+                "[ERROR] ❌ {} timed out after {}s.",
+                name,
+                limit.as_secs()
+            ));
+            HAD_FAILURE.store(true, Ordering::Relaxed);
+            false
+        }
+        Err(CmdError::Spawn(e)) => {
             logs.push(format!(
                 "[ERROR] ❌ Failed to start command '{}': {}",
+                program, e
+            ));
+            HAD_FAILURE.store(true, Ordering::Relaxed);
+            false
+        }
+        Err(CmdError::Wait(e)) => {
+            logs.push(format!(
+                "[ERROR] ❌ Failed while waiting for '{}': {}",
                 program, e
             ));
             HAD_FAILURE.store(true, Ordering::Relaxed);
@@ -308,7 +499,7 @@ pub(crate) fn read_to_string_bounded(
 }
 
 pub(crate) fn current_uid() -> Option<u32> {
-    let output = Command::new("id").arg("-u").output().ok()?;
+    let output = run_output_with_timeout("id", &["-u"], SHORT_CMD_TIMEOUT).ok()?;
     if !output.status.success() {
         return None;
     }
