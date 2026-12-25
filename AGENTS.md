@@ -17,7 +17,14 @@ Kubuntu と Termux 向けのシステム一括更新ツール（`system-all-upda
 
 ## 主要エントリポイント
 
-- `src/main.rs`: CLI 本体、並列更新レーン、`--install-service` 実装、単体テスト
+- `src/main.rs`: エントリポイント、実行ロック取得、並列更新レーン制御、終了コード集約
+- `src/cli.rs`: CLI 引数パース（`Options` / `ParsedArgs`）とヘルプ表示
+- `src/exec.rs`: タイムアウト付きコマンド実行ヘルパー、特権ラッパー判定、サイズ上限付きファイル読込、実行ロック管理
+- `src/service.rs`: systemd ユニット生成（`TimeoutStartSec=3600`）・`--install-service` 実装・`SUDO_USER` 解決
+- `src/snap.rs`: Snap 個別更新、実行中アプリの自動終了・延期分類、スナップ名バリデーション
+- `src/termux.rs`: Termux 環境向け更新（`pkg` / `npm` / `cargo-update`）、Node CLI shebang 修正、Termux ジョブ登録
+- `src/updaters.rs`: references（`git pull`）・apt・VS Code・rustup・npm・cargo・flatpak・fwupd の各更新処理
+- `src/tests.rs`: 全モジュール対象の単体テストスイート
 - `termux-job.rs`: Termux `termux-job-scheduler` から呼び出されるジョブ実行スクリプト
 - `Cargo.toml`: クレート定義（MSRV / edition 2024 / 依存ゼロ方針の正本）
 
