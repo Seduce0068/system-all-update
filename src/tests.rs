@@ -1,9 +1,11 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 use crate::cli::{Options, ParsedArgs, parse_args_from};
-use crate::exec::{acquire_run_lock_at, read_to_string_bounded, which_command};
+use crate::exec::{acquire_run_lock_at, read_to_string_bounded, run_lock_path, which_command};
 use crate::service::{
     resolve_service_user, resolve_service_user_from_passwd, systemd_service_units,
 };
@@ -12,7 +14,7 @@ use crate::snap::{
     parse_auto_close_list, parse_snap_refresh_list,
 };
 use crate::termux::{fix_shebang_in_file, resolve_termux_job_exe, termux_job_script};
-use crate::updaters::parse_flatpak_app_installed;
+use crate::updaters::{has_tracked_changes, parse_flatpak_app_installed};
 
 fn args(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
@@ -270,6 +272,80 @@ fn run_lock_removes_lock_file_on_drop() {
 }
 
 #[test]
+fn run_lock_concurrent_acquisitions_yield_single_winner() {
+    let lock_path = env::temp_dir().join(format!(
+        "system-all-update-lock-race-test-{}.lock",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&lock_path);
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let path = lock_path.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            acquire_run_lock_at(path)
+        }));
+    }
+    let locks: Vec<_> = handles
+        .into_iter()
+        .filter_map(|handle| handle.join().unwrap())
+        .collect();
+    assert_eq!(locks.len(), 1, "exactly one acquisition may win");
+    drop(locks);
+    assert!(
+        !lock_path.exists(),
+        "the winner must clean up its lock on drop"
+    );
+}
+
+#[test]
+fn run_lock_drop_does_not_remove_another_owners_lock() {
+    let lock_path = env::temp_dir().join(format!(
+        "system-all-update-lock-drop-test-{}.lock",
+        std::process::id()
+    ));
+    let _ = fs::remove_file(&lock_path);
+    let lock = acquire_run_lock_at(lock_path.clone()).expect("initial acquisition");
+    // Another process replaced our lock after a stale-lock recovery.
+    fs::write(&lock_path, "1\n").unwrap();
+    drop(lock);
+    assert_eq!(
+        fs::read_to_string(&lock_path).unwrap(),
+        "1\n",
+        "drop must not delete a lock owned by another pid"
+    );
+    let _ = fs::remove_file(&lock_path);
+}
+
+#[test]
+fn run_lock_path_ignores_xdg_runtime_dir() {
+    let home = Path::new("/home/tester");
+    let temp = Path::new("/tmp");
+    let runtime = Path::new("/run/user/1000");
+    let expected = PathBuf::from("/home/tester/.cache/system-all-update.lock");
+    assert_eq!(
+        run_lock_path(Some(home), Some(runtime), temp, Some(1000)),
+        expected
+    );
+    assert_eq!(run_lock_path(Some(home), None, temp, Some(1000)), expected);
+}
+
+#[test]
+fn run_lock_path_falls_back_to_temp_with_uid() {
+    let temp = Path::new("/tmp");
+    assert_eq!(
+        run_lock_path(None, None, temp, Some(1000)),
+        PathBuf::from("/tmp/system-all-update-1000.lock")
+    );
+    assert_eq!(
+        run_lock_path(None, None, temp, None),
+        PathBuf::from("/tmp/system-all-update.lock")
+    );
+}
+
+#[test]
 fn snap_name_validation_rejects_flags_and_globs() {
     assert!(is_valid_snap_name("bitwarden"));
     assert!(is_valid_snap_name("firefox-esr"));
@@ -314,6 +390,23 @@ fn parse_flatpak_app_installed_requires_exact_line_match() {
         out,
         "com.visualstudio.code-insiders"
     ));
+}
+
+#[test]
+fn has_tracked_changes_ignores_untracked_files() {
+    assert!(!has_tracked_changes(""));
+    assert!(!has_tracked_changes("?? downloaded.tar.gz\n?? notes/\n"));
+
+    for porcelain in [
+        " M src/lib.rs\n?? downloaded.tar.gz\n",
+        "A  new.txt\n",
+        "UU conflict.txt\n",
+    ] {
+        assert!(
+            has_tracked_changes(porcelain),
+            "tracked change must block the pull: {porcelain:?}"
+        );
+    }
 }
 
 #[test]

@@ -15,6 +15,11 @@ pub(crate) fn update_references(dry_run: bool) {
     print_logs(&logs);
 }
 
+/// Updates `$HOME/references` with a fast-forward pull.
+///
+/// Returns `false` only when the pull itself fails. An intentional skip
+/// (tracked local changes, or an unreadable repository status) is not an
+/// update failure: it returns `true` and explains the reason in `logs`.
 pub(crate) fn update_references_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
     // マシン固有の絶対パスを使わず、実行ユーザーの HOME から解決する。
     let home = match non_empty_env("HOME") {
@@ -45,14 +50,34 @@ pub(crate) fn update_references_into(dry_run: bool, logs: &mut Vec<String>) -> b
         return true;
     }
 
-    let dirty = Command::new("git")
+    let status = Command::new("git")
         .args(["-C", ref_path, "status", "--porcelain"])
-        .output()
-        .map(|o| !o.status.success() || !o.stdout.is_empty())
-        .unwrap_or(true);
-    if dirty {
-        logs.push("[WARN] References repository has local changes; skipping git pull.".to_string());
-        return true;
+        .output();
+    match status {
+        Ok(output) if output.status.success() => {
+            let porcelain = String::from_utf8_lossy(&output.stdout);
+            if has_tracked_changes(&porcelain) {
+                logs.push(
+                    "[WARN] References repository has changes to tracked files; skipping git pull."
+                        .to_string(),
+                );
+                return true;
+            }
+        }
+        Ok(output) => {
+            logs.push(format!(
+                "[WARN] git status failed in references repository (exit code {:?}); skipping git pull.",
+                output.status.code()
+            ));
+            return true;
+        }
+        Err(err) => {
+            logs.push(format!(
+                "[WARN] Could not run git status in references repository: {}; skipping git pull.",
+                err
+            ));
+            return true;
+        }
     }
     run_cmd_captured(
         "References Git Pull",
@@ -61,6 +86,15 @@ pub(crate) fn update_references_into(dry_run: bool, logs: &mut Vec<String>) -> b
         dry_run,
         logs,
     )
+}
+
+/// Returns whether `git status --porcelain` output contains changes that
+/// block a fast-forward pull.
+///
+/// Untracked entries (`??`) are ignored on purpose: downloaded files alone
+/// would otherwise disable reference updates forever.
+pub(crate) fn has_tracked_changes(porcelain: &str) -> bool {
+    porcelain.lines().any(|line| !line.starts_with("??"))
 }
 
 pub(crate) fn update_system(dry_run: bool) {
