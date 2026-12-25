@@ -12,6 +12,11 @@ use std::process::Command;
 use chrono::Local;
 use fs2::FileExt;
 
+/// `install_termux_job` replaces this literal with the path of the running
+/// binary before writing the script, so the job always launches what the user
+/// installed.
+const SYSTEM_ALL_UPDATE_EXE: &str = "__SYSTEM_ALL_UPDATE_EXE__";
+
 fn main() {
     let home = std::env::var("HOME")
         .ok()
@@ -45,8 +50,8 @@ fn main() {
         return;
     }
 
-    let exe = format!("{}/.local/bin/system-all-update", home);
-    let output = match Command::new(&exe).output() {
+    let exe = SYSTEM_ALL_UPDATE_EXE;
+    let output = match Command::new(exe).output() {
         Ok(output) => output,
         Err(error) => {
             append_log(
@@ -70,7 +75,7 @@ fn main() {
     append_log(&log_path, &entry);
 
     // 次回以降は 24 時間周期で再登録する。
-    match Command::new(&exe).arg("--install-service").status() {
+    match Command::new(exe).arg("--install-service").status() {
         Ok(s) if s.success() => {}
         Ok(s) => append_log(
             &log_path,
