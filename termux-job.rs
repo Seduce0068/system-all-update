@@ -3,6 +3,7 @@
 //! [dependencies]
 //! chrono = "0.4"
 //! fs2 = "0.4"
+//! libc = "0.2"
 //! ```
 
 use std::fs::{self, File, OpenOptions};
@@ -164,6 +165,7 @@ fn open_private_regular_file(path: &Path, append: bool) -> io::Result<File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
@@ -172,6 +174,11 @@ fn open_private_regular_file(path: &Path, append: bool) -> io::Result<File> {
             io::ErrorKind::InvalidInput,
             "opened target is not a regular file",
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
 }
@@ -192,7 +199,9 @@ fn truncate_tail_utf8(text: &str, max_bytes: usize) -> String {
 }
 
 fn append_log(path: &Path, text: &str) {
-    let _ = append_log_with_limit(path, text, MAX_LOG_BYTES);
+    if let Err(error) = append_log_with_limit(path, text, MAX_LOG_BYTES) {
+        eprintln!("failed to append log {}: {}", path.display(), error);
+    }
 }
 
 fn append_log_with_limit(path: &Path, text: &str, max_bytes: u64) -> io::Result<()> {
@@ -208,16 +217,22 @@ fn append_log_with_limit(path: &Path, text: &str, max_bytes: u64) -> io::Result<
         payload = truncate_tail_utf8(&payload, max_usize);
     }
 
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.len().saturating_add(payload.len() as u64) > max_bytes {
-            let mut prev_name = path.as_os_str().to_os_string();
-            prev_name.push(".prev");
-            let prev_path = PathBuf::from(prev_name);
-            if ensure_regular_or_absent(&prev_path).is_ok() {
-                let _ = fs::remove_file(&prev_path);
-                let _ = fs::rename(path, &prev_path);
-            }
+    let should_rotate = match fs::symlink_metadata(path) {
+        Ok(meta) => meta.len().saturating_add(payload.len() as u64) > max_bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err),
+    };
+    if should_rotate {
+        let mut prev_name = path.as_os_str().to_os_string();
+        prev_name.push(".prev");
+        let prev_path = PathBuf::from(prev_name);
+        ensure_regular_or_absent(&prev_path)?;
+        match fs::remove_file(&prev_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
         }
+        fs::rename(path, &prev_path)?;
     }
 
     let mut file = open_private_regular_file(path, true)?;
@@ -275,6 +290,44 @@ mod tests {
             .expect("invoke mkfifo");
         assert!(status.success(), "mkfifo failed");
         assert!(open_private_regular_file(&fifo, true).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_private_regular_file_tightens_existing_permissions_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir("existing-perms");
+        let path = dir.join("job.lock");
+        fs::write(&path, b"").expect("write existing lock");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).expect("set 0644");
+
+        let file = open_private_regular_file(&path, false).expect("open existing lock");
+        let mode = fs::metadata(&path).expect("stat lock").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected existing file tightened to 0600");
+
+        drop(file);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn append_log_with_limit_reports_rotation_failure() {
+        let dir = temp_dir("log-rotate-failure");
+        let log_path = dir.join("job.log");
+        let prev_path = dir.join("job.log.prev");
+        fs::write(&log_path, "existing\n").expect("write existing log");
+        fs::create_dir(&prev_path).expect("create blocking prev path");
+
+        let error = append_log_with_limit(&log_path, "new-entry", 8)
+            .expect_err("rotation failure must be reported");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            fs::read_to_string(&log_path).expect("read original log"),
+            "existing\n"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
