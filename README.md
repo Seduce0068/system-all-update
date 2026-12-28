@@ -2,8 +2,7 @@
 
 > **正本リポジトリ**: 本リポジトリ（`Seduce0068/system-all-update`）が
 > `system-all-update` の正本です。導入・更新・Issue 起票・PR 作成は
-> 本リポジトリを対象にしてください（`Seduce0068/system_all_update` は
-> 非推奨の重複リポジトリです）。
+> 本リポジトリを対象にしてください。
 
 Kubuntu 向けのシステム一括更新ツール。references、システムコンポーネント、
 アプリケーションを更新する。Cargo パッケージ自体は外部クレートに依存せず std のみで構築する
