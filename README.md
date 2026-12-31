@@ -88,6 +88,7 @@ Android の JobScheduler により正確な時刻指定はできない。
 - 再起動後も維持: `--persisted true`
 - 実行スクリプト: `~/.config/system-all-update/termux-job.rs`
   （`--install-service` を実行したバイナリのパスを埋め込む。移動した場合は再実行する）
+- `HOME` が未設定・空・相対パスの場合は起動時に失敗する（フォールバックしない）
 - ログ: `~/.local/share/system-all-update/job.log`
 - 登録確認: `termux-job-scheduler --pending`
 - 解除: `termux-job-scheduler --cancel --job-id 1`
@@ -102,8 +103,8 @@ Android の JobScheduler により正確な時刻指定はできない。
 
 ```bash
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --all-targets --locked
 ```
 
 ## ライセンス
