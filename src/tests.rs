@@ -3,21 +3,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 use std::thread;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
 use crate::cli::{Options, ParsedArgs, parse_args_from};
+#[cfg(unix)]
 use crate::exec::{
-    CmdError, acquire_run_lock_at, read_to_string_bounded, run_cmd_captured_with_timeout,
-    run_cmd_fwupd_captured_with_timeout, run_cmd_optional_with_timeout, run_cmd_with_timeout,
-    run_lock_path, run_output_with_timeout, run_status_with_timeout, which_command,
+    CmdError, run_cmd_captured_with_timeout, run_cmd_fwupd_captured_with_timeout,
+    run_cmd_optional_with_timeout, run_cmd_with_timeout, run_output_with_timeout,
+    run_status_with_timeout,
 };
+use crate::exec::{acquire_run_lock_at, read_to_string_bounded, run_lock_path, which_command};
 use crate::service::{
     SYSTEMD_TIMEOUT_START_SEC, resolve_service_user, resolve_service_user_from_passwd,
     systemd_service_units,
 };
+#[cfg(unix)]
+use crate::snap::needs_authentication;
 use crate::snap::{
-    SnapRefreshOutcome, classify_snap_failure, is_valid_snap_name, needs_authentication,
-    parse_auto_close_list, parse_snap_refresh_list,
+    SnapRefreshOutcome, classify_snap_failure, is_valid_snap_name, parse_auto_close_list,
+    parse_snap_refresh_list,
 };
 use crate::termux::{fix_shebang_in_file, resolve_termux_job_exe, termux_job_script};
 use crate::updaters::{has_tracked_changes, parse_flatpak_app_installed};
