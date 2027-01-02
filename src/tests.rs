@@ -329,7 +329,10 @@ fn resolve_service_user_fails_closed_when_sudo_user_missing() {
 
 #[test]
 fn which_command_finds_sh_and_rejects_missing() {
+    #[cfg(unix)]
     assert!(which_command("sh"));
+    #[cfg(windows)]
+    assert!(which_command("cmd"));
     assert!(!which_command("definitely_nonexistent_cmd_20261218"));
     assert!(!which_command(""));
 }
@@ -612,4 +615,34 @@ fn termux_job_script_embeds_resolved_exe() {
 fn termux_job_script_escapes_special_characters() {
     let exe = Path::new("/tmp/a\"b/system-all-update");
     assert!(termux_job_script(exe).contains(r#""/tmp/a\"b/system-all-update""#));
+}
+
+#[test]
+fn windows_winget_success_code_accepts_zero_and_no_update() {
+    use crate::windows::{WINGET_NO_UPDATE_CODE, is_winget_success_code};
+
+    assert!(is_winget_success_code(Some(0)));
+    assert!(is_winget_success_code(Some(WINGET_NO_UPDATE_CODE)));
+    assert!(!is_winget_success_code(Some(1)));
+    assert!(!is_winget_success_code(None));
+}
+
+#[test]
+fn windows_parse_tasklist_pid_alive_matches_exact_pid() {
+    use crate::windows::parse_tasklist_pid_alive;
+
+    let sample = "\"system-all-update.exe\",\"12345\",\"Console\",\"1\",\"8,120 K\"\r\n";
+    assert!(parse_tasklist_pid_alive(sample, 12345));
+    assert!(!parse_tasklist_pid_alive(sample, 1234));
+    assert!(!parse_tasklist_pid_alive(
+        "INFO: No tasks are running which match the specified criteria.\r\n",
+        12345
+    ));
+}
+
+#[test]
+fn windows_install_service_dry_run_succeeds() {
+    use crate::windows::install_windows_service;
+
+    assert!(install_windows_service(true));
 }

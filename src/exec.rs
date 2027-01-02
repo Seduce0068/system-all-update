@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant};
 pub(crate) static HAD_FAILURE: AtomicBool = AtomicBool::new(false);
 
 pub(crate) const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(1800);
-const SHORT_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const SHORT_CMD_TIMEOUT: Duration = Duration::from_secs(10);
 const CMD_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Debug)]
@@ -49,7 +50,8 @@ pub(crate) fn run_status_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Result<ExitStatus, CmdError> {
-    let mut child = Command::new(program)
+    let resolved = resolve_program_for_spawn(program);
+    let mut child = Command::new(&resolved)
         .args(args)
         .spawn()
         .map_err(CmdError::Spawn)?;
@@ -61,7 +63,8 @@ pub(crate) fn run_output_with_timeout(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Output, CmdError> {
-    let mut child = Command::new(program)
+    let resolved = resolve_program_for_spawn(program);
+    let mut child = Command::new(&resolved)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -498,12 +501,30 @@ pub(crate) fn read_to_string_bounded(
     String::from_utf8(buf).map_err(|e| format!("file {} is not valid UTF-8: {}", path.display(), e))
 }
 
-pub(crate) fn current_uid() -> Option<u32> {
-    let output = run_output_with_timeout("id", &["-u"], SHORT_CMD_TIMEOUT).ok()?;
-    if !output.status.success() {
-        return None;
+pub(crate) fn user_home_dir() -> Option<String> {
+    #[cfg(unix)]
+    {
+        non_empty_env("HOME")
     }
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    #[cfg(not(unix))]
+    {
+        non_empty_env("HOME").or_else(|| non_empty_env("USERPROFILE"))
+    }
+}
+
+pub(crate) fn current_uid() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let output = run_output_with_timeout("id", &["-u"], SHORT_CMD_TIMEOUT).ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    }
 }
 
 pub(crate) fn is_termux() -> bool {
@@ -527,19 +548,54 @@ pub(crate) fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-pub(crate) fn which_command(cmd: &str) -> bool {
+pub(crate) fn resolve_command_path(cmd: &str) -> Option<PathBuf> {
     if cmd.is_empty() {
-        return false;
+        return None;
     }
     let cmd_path = Path::new(cmd);
     if cmd_path.components().count() > 1 {
-        return is_executable_file(cmd_path);
+        return is_executable_file(cmd_path).then(|| cmd_path.to_path_buf());
     }
-    let Some(path_var) = env::var_os("PATH") else {
-        return false;
-    };
-    env::split_paths(&path_var)
-        .any(|dir| !dir.as_os_str().is_empty() && is_executable_file(&dir.join(cmd)))
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        let direct = dir.join(cmd);
+        if is_executable_file(&direct) {
+            return Some(direct);
+        }
+        #[cfg(windows)]
+        {
+            let pathext =
+                env::var_os("PATHEXT").unwrap_or_else(|| OsString::from(".COM;.EXE;.BAT;.CMD"));
+            for ext in pathext
+                .to_string_lossy()
+                .split(';')
+                .filter(|e| !e.is_empty())
+            {
+                let candidate = dir.join(format!("{}{}", cmd, ext));
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn resolve_program_for_spawn(program: &str) -> OsString {
+    #[cfg(windows)]
+    {
+        if let Some(resolved) = resolve_command_path(program) {
+            return resolved.into_os_string();
+        }
+    }
+    OsString::from(program)
+}
+
+pub(crate) fn which_command(cmd: &str) -> bool {
+    resolve_command_path(cmd).is_some()
 }
 
 pub(crate) struct RunLock {
@@ -677,7 +733,21 @@ pub(crate) fn acquire_run_lock_at(lock_path: PathBuf) -> Option<RunLock> {
         let alive = existing
             .trim()
             .parse::<u32>()
-            .map(|owner| Path::new(&format!("/proc/{owner}")).exists())
+            .map(|owner| {
+                #[cfg(unix)]
+                {
+                    Path::new(&format!("/proc/{owner}")).exists()
+                }
+                #[cfg(windows)]
+                {
+                    crate::windows::is_pid_alive_windows(owner)
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    let _ = owner;
+                    false
+                }
+            })
             .unwrap_or(false);
         if alive {
             eprintln!(
@@ -725,7 +795,7 @@ pub(crate) fn run_lock_path(
 }
 
 pub(crate) fn acquire_run_lock() -> Option<RunLock> {
-    let home = non_empty_env("HOME").map(PathBuf::from);
+    let home = user_home_dir().map(PathBuf::from);
     let runtime_dir = non_empty_env("XDG_RUNTIME_DIR").map(PathBuf::from);
     let lock_path = run_lock_path(
         home.as_deref(),
