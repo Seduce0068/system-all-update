@@ -4,6 +4,7 @@ mod service;
 mod snap;
 mod termux;
 mod updaters;
+mod windows;
 
 #[cfg(test)]
 mod tests;
@@ -143,7 +144,11 @@ fn main() {
     println!("========================================");
 
     if opts.install_service {
-        let ok = install_systemd_services(opts.dry_run);
+        let ok = if windows::is_windows_mode() {
+            windows::install_windows_service(opts.dry_run)
+        } else {
+            install_systemd_services(opts.dry_run)
+        };
         drop(run_lock);
         if !ok {
             std::process::exit(1);
@@ -153,7 +158,9 @@ fn main() {
 
     let run_all = !opts.references_only && !opts.system_only && !opts.apps_only;
 
-    if run_all && !is_termux() {
+    if run_all && windows::is_windows_mode() {
+        windows::run_all_windows_parallel(opts.dry_run);
+    } else if run_all && !is_termux() {
         run_all_parallel(opts.dry_run);
     } else {
         if run_all || opts.references_only {

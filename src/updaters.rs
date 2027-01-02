@@ -3,8 +3,8 @@ use std::process::Command;
 
 use crate::exec::{
     WRAP_APT_AUTOREMOVE, WRAP_APT_UPDATE, WRAP_APT_UPGRADE, WRAP_SNAP_REFRESH, is_termux,
-    non_empty_env, print_logs, privileged_args, run_cmd_captured, run_cmd_fwupd_captured,
-    run_cmd_optional, which_command,
+    print_logs, privileged_args, run_cmd_captured, run_cmd_fwupd_captured, run_cmd_optional,
+    user_home_dir, which_command,
 };
 use crate::snap::update_snaps_into;
 use crate::termux::{update_termux_apps, update_termux_system};
@@ -21,19 +21,22 @@ pub(crate) fn update_references(dry_run: bool) {
 /// (tracked local changes, or an unreadable repository status) is not an
 /// update failure: it returns `true` and explains the reason in `logs`.
 pub(crate) fn update_references_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
-    // マシン固有の絶対パスを使わず、実行ユーザーの HOME から解決する。
-    let home = match non_empty_env("HOME") {
+    // マシン固有の絶対パスを使わず、実行ユーザーのホームディレクトリから解決する。
+    let home = match user_home_dir() {
         Some(home) => home,
         None => {
-            logs.push("[WARN] HOME is not set; skipping references update.".to_string());
+            logs.push(
+                "[WARN] HOME/USERPROFILE is not set; skipping references update.".to_string(),
+            );
             return true;
         }
     };
-    let ref_path = format!("{}/references", home);
-    let ref_path = ref_path.as_str();
+    let ref_buf = Path::new(&home).join("references");
+    let ref_path_owned = ref_buf.to_string_lossy().into_owned();
+    let ref_path = ref_path_owned.as_str();
     logs.push(format!("\n=== 📚 Updating References ({}) ===", ref_path));
 
-    if !Path::new(ref_path).exists() {
+    if !ref_buf.exists() {
         logs.push(format!(
             "[WARN] References path '{}' does not exist. Skipping.",
             ref_path
@@ -41,8 +44,7 @@ pub(crate) fn update_references_into(dry_run: bool, logs: &mut Vec<String>) -> b
         return true;
     }
 
-    let git_dir = format!("{}/.git", ref_path);
-    if !Path::new(&git_dir).exists() {
+    if !ref_buf.join(".git").exists() {
         logs.push(format!(
             "[WARN] References path '{}' is not a git repository. Skipping git pull.",
             ref_path
@@ -99,6 +101,10 @@ pub(crate) fn has_tracked_changes(porcelain: &str) -> bool {
 
 pub(crate) fn update_system(dry_run: bool) {
     let mut logs = Vec::new();
+    if crate::windows::is_windows_mode() {
+        crate::windows::update_windows_system(dry_run);
+        return;
+    }
     if is_termux() {
         update_termux_system(dry_run);
         return;
@@ -223,6 +229,10 @@ pub(crate) fn update_npm_into(dry_run: bool, logs: &mut Vec<String>) -> bool {
 
 pub(crate) fn update_apps(dry_run: bool) {
     let mut logs = Vec::new();
+    if crate::windows::is_windows_mode() {
+        crate::windows::update_windows_apps(dry_run);
+        return;
+    }
     if is_termux() {
         update_termux_apps(dry_run);
         return;
